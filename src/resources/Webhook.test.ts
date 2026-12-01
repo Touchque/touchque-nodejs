@@ -1,8 +1,11 @@
 import { describe, test, expect, vi, afterEach } from 'vitest';
 import * as crypto from 'crypto';
+import { readFileSync } from 'fs';
+import { resolve } from 'path';
 import { inspect } from 'util';
 import { Webhook, MemoryWebhookReplayCache } from './Webhook';
 import { TouchqueWebhookSignatureError, TouchqueWebhookReplayError } from '../errors';
+import type { RiskLevel } from '../types';
 
 const SECRET = 'whsec_test';
 
@@ -183,6 +186,13 @@ describe('Webhook.verify — matches the backend signing scheme', () => {
     expect(result.status === 'SUCCESS').toBe(true);
   });
 
+  test('a login result carries riskLevel next to riskScore, both typed', () => {
+    const result = new Webhook(SECRET).verify(serverWebhook(freshPayload({ riskScore: 0.3, riskLevel: 'medium' })));
+    const level: RiskLevel | undefined = result.riskLevel;
+    const score: number | undefined = result.riskScore;
+    expect([level, score]).toEqual(['medium', 0.3]);
+  });
+
   test('the API secret is not enumerable: console.log / JSON.stringify do not show it', () => {
     const webhook = new Webhook(SECRET);
     expect(JSON.stringify({ webhook })).not.toContain(SECRET);
@@ -191,6 +201,23 @@ describe('Webhook.verify — matches the backend signing scheme', () => {
     // Still used to verify.
     expect(webhook.isValid(serverWebhook(freshPayload()))).toBe(true);
   });
+});
+
+// The backend's golden vectors, shared by every server SDK (fixtures/webhook-vectors.json).
+describe('Webhook.verify — the shared webhook vectors', () => {
+  const fx = JSON.parse(readFileSync(resolve(__dirname, '../../fixtures/webhook-vectors.json'), 'utf8')) as {
+    secret: string; vectors: Array<{ description: string; payload: Record<string, unknown>; expected_signature: string; delivered_body: string }>;
+  };
+  test('there is a login result with riskLevel among them', () => {
+    expect(fx.vectors.some((v) => typeof v.payload.riskLevel === 'string' && typeof v.payload.riskScore === 'number')).toBe(true);
+  });
+  for (const v of fx.vectors) {
+    test(v.description, () => {
+      const result = new Webhook(fx.secret).verify({ rawBody: v.delivered_body, signature: v.expected_signature, toleranceSeconds: 0 });
+      expect(result.requestId).toBe(v.payload.requestId);
+      if (v.payload.riskLevel !== undefined) expect(result.riskLevel).toBe(v.payload.riskLevel);
+    });
+  }
 });
 
 describe('Webhook.verify — replay protection (A12)', () => {

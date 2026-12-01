@@ -228,7 +228,43 @@ export interface GetUserResponse {
 
 // ─── Offline Sign ────────────────────────────────────────────────
 
-export interface OfflineChallengeOptions {
+/**
+ * What the end user's page and your system know about a sign-in, for the risk engine and your
+ * workspace's rules: the same inputs `login.request` takes, also accepted by the offline QR and
+ * code, passkey sign-in and recovery. Every field is optional; leaving one out changes nothing.
+ */
+export interface RiskEvidenceOptions {
+  /**
+   * The page's Device risk identification, as it came: the `touchque_request_id` form field the
+   * tag fills, the `X-Touchque-Device` header, or `deviceRisk.identify()`'s requestId. Sent
+   * whenever it is a string, cut to 64 characters. `''` says the page should have carried one and
+   * did not (`device_identification_missing`, measured only); leave it out where the page has no tag.
+   */
+  deviceRiskRequestId?: string;
+  /** The page's device report (`deviceRisk.collect()`), passed through untouched. */
+  deviceRisk?: string;
+  /** The end user's page check from `@touchque/web` (`startClientSignals().encode()`), passed through untouched. */
+  clientSignals?: string;
+  /** When the user's sign-in security last changed in YOUR system (see `LoginRequestOptions.securityChanges`). */
+  securityChanges?: SecurityChanges;
+  /** For your Touchque Actions only (`event.context`): any JSON object up to 4 KB. Never shown on the phone. */
+  context?: Record<string, unknown>;
+}
+
+/**
+ * How risky Touchque's risk engine found a request, in one word instead of a score:
+ * - `low`: allowed without number matching;
+ * - `medium`: number matching for a signal that is not a blind spot;
+ * - `high`: a hard signal;
+ * - `critical`: the engine refused it (BLOCK);
+ * - `unknown`: the only friction is a blind spot (no usable address, counters unavailable);
+ * - `unavailable`: the risk engine gave no verdict.
+ * New values may be added in minor versions. `riskScore`, where an answer still has it, is a
+ * capped sum of flag weights, not a probability: compare `riskLevel` instead.
+ */
+export type RiskLevel = 'low' | 'medium' | 'high' | 'critical' | 'unknown' | 'unavailable';
+
+export interface OfflineChallengeOptions extends RiskEvidenceOptions {
   /** User identifier in YOUR system */
   externalUsername: string;
   /** The action being approved (an Action Type slug/id from your Dashboard) */
@@ -262,6 +298,13 @@ export interface OfflineChallengeOptions {
   qrFormat?: OfflineQrFormat;
   /** Also return `qrTerminal`: the QR drawn with Unicode half blocks, ready to print in a terminal. */
   includeQrTerminal?: boolean;
+  /**
+   * Your page can run a passkey ceremony for this sign-in. When the risk check asks for a
+   * phishing-resistant approval and the user has a passkey, Touchque then refuses the QR with 403
+   * `passkey_required` (`reason` `'risk'`) so the page runs the passkey instead; without it the
+   * QR keeps a number to match. Default false, sent only when true.
+   */
+  passkeyCapable?: boolean;
 }
 
 /** The offline QR's format: `'standard'` (`TQ2.`) or `'compact'` (`TQ3:`, for terminals and small screens). */
@@ -290,6 +333,12 @@ export interface OfflineChallengeResponse {
    * QR needs no number matching.
    */
   challengeCode?: string;
+  /** "Why?" case code of this decision (`K7P-2QX`), as on `login.request`. */
+  caseCode?: string;
+  /** Why number matching is needed (a fixed list, never a score); absent when it is not. */
+  reasons?: RiskReason[];
+  /** How risky the risk engine found it (see {@link RiskLevel}). */
+  riskLevel?: RiskLevel;
 }
 
 export interface OfflineVerifyOptions {
@@ -298,14 +347,23 @@ export interface OfflineVerifyOptions {
   code: string;
 }
 
-export interface OfflineTotpVerifyOptions {
+export interface OfflineTotpVerifyOptions extends RiskEvidenceOptions {
   externalUsername: string;
   code: string;
   /** The action the code is for; critical actions are refused. */
   type?: string;
   clientIp?: string;
+  /** The end user's browser (User-Agent), for the risk engine. */
+  userAgent?: string;
   /** The push request this sign-in belongs to: a code is refused once the phone rejected it. */
   requestId?: string;
+  /**
+   * Your page can run a passkey ceremony for this sign-in. When the risk check asks for a
+   * phishing-resistant approval and the user has a passkey, Touchque then refuses the code with 403
+   * `passkey_required` (`reason` `'risk'`) so the page runs the passkey instead; without it the
+   * code is checked as usual. Default false, sent only when true.
+   */
+  passkeyCapable?: boolean;
 }
 
 /**
@@ -363,13 +421,27 @@ export interface OfflineTotpVerifiersResult {
 
 export interface OfflineVerifyResult {
   approved: boolean;
-  /** When not approved: invalid_code | locked | expired | used | unknown_challenge | request_rejected | too_many_failures | frozen | … */
+  /**
+   * When not approved: invalid_code | locked | expired | used | unknown_challenge | request_rejected |
+   * too_many_failures | frozen | step_up_required | passkey_required | phone_not_attested | blocked | …
+   */
   reason?: string;
+  /**
+   * What lies behind `reason`, when the API names it: `'action'` (one of your Touchque Actions) or
+   * `'risk'` (the risk check) for `passkey_required`, `'action'` for `blocked`.
+   */
+  detail?: string;
   /** Wrong codes left before the challenge locks (only with reason `invalid_code`). */
   attemptsLeft?: number;
   challengeId?: string;
   externalUsername?: string;
   type?: string;
+  /** "Why?" case code of this decision (`K7P-2QX`), to show the user. */
+  caseCode?: string;
+  /** Why the risk check asked for more (a fixed list, never a score); absent when it did not. */
+  reasons?: RiskReason[];
+  /** How risky the risk engine found it (see {@link RiskLevel}). */
+  riskLevel?: RiskLevel;
 }
 
 /** The device an offline sign-in pack is for (a laptop, a kiosk, a field tablet). */
@@ -561,11 +633,29 @@ export interface LoginRequestOptions {
    */
   deviceRisk?: string;
   /**
-   * The Touchque Device Risk identification (from the Device Risk SDK's tag
-   * or identify call); optional. Preferred over \`deviceRisk\`. Usable for
-   * this account only.
+   * The Touchque Device Risk identification (from the Device Risk SDK's tag:
+   * its \`touchque_request_id\` form field or \`X-Touchque-Device\` header, or its
+   * identify call); optional. Preferred over \`deviceRisk\`. Usable for this
+   * account only. Sent whenever it is a string, cut to 64 characters: \`''\`
+   * says the page should have carried one and did not
+   * (\`device_identification_missing\`, measured only). Leave it out on pages
+   * without the tag.
    */
   deviceRiskRequestId?: string;
+  /**
+   * The sign-in this request belongs to: the `correlationId` of the
+   * `risk.check` (or the passkey sign-in step-up) that came before it for the
+   * same user, within 10 minutes. Touchque's risk engine then reads them as
+   * one sign-in. Any other value is ignored.
+   */
+  parentCorrelationId?: string;
+  /**
+   * Your page can run a passkey ceremony for this request (`@touchque/web`
+   * `passkeys.approveLogin`). When Touchque's risk check asks for a
+   * phishing-resistant approval and the user has a passkey, the request then
+   * waits for the passkey (`requiresPasskey`) instead of a push. Default false.
+   */
+  passkeyCapable?: boolean;
   /**
    * For your Touchque Actions only (`event.context`): roles, plan, amount…
    * Any JSON object up to 4 KB. Never shown on the phone.
@@ -633,6 +723,8 @@ export interface LoginRequestResponse {
   caseCode?: string;
   /** Why number matching or a passkey is needed (a fixed list, never a score); absent for a plain push. */
   reasons?: RiskReason[];
+  /** How risky the risk engine found it (see {@link RiskLevel}); absent from older servers. */
+  riskLevel?: RiskLevel;
   message: string;
   expiresAt: string;
   /**
@@ -725,6 +817,8 @@ export interface LoginStatusResponse {
   revoked?: boolean;
   /** `COACHED`: someone on the phone told the user to approve. `UNDO`: the user undid it. */
   revokeReason?: 'UNDO' | 'COACHED' | null;
+  /** How risky the risk engine found the request (see {@link RiskLevel}); absent from older servers. */
+  riskLevel?: RiskLevel;
   /**
    * A request made with `reply`, once the person typed it back: the ciphertext only. Open it
    * with `openCodeReply(privateKey, requestId, reply.ct)`. A CONFIRMED request without it was
@@ -793,7 +887,11 @@ export interface RiskCheckOptions {
   clientSignals?: string;
   /** The Touchque Device Risk report (from the Device Risk SDK's tag or collect call), passed through untouched; optional. A device signal is never silent. */
   deviceRisk?: string;
-  /** The Touchque Device Risk identification (from the Device Risk SDK's tag or identify call); optional. Preferred over `deviceRisk`. */
+  /**
+   * The Touchque Device Risk identification (from the Device Risk SDK's tag: its `touchque_request_id`
+   * field or `X-Touchque-Device` header, or its identify call); optional. Preferred over `deviceRisk`.
+   * Sent whenever it is a string, cut to 64 characters; `''` says the page should have carried one and did not.
+   */
   deviceRiskRequestId?: string;
   /**
    * Your own limit on how long ago the last phone approval in this browser
@@ -847,6 +945,13 @@ export interface RiskCheckResult {
    * `prompt` is always true and the reasons say what would have happened.
    */
   silentMode: 'enforce' | 'shadow';
+  /**
+   * This check's id. When it asks (`prompt: true`), pass it as
+   * `parentCorrelationId` on the `login.request` that follows for the same
+   * user (within 10 minutes): Touchque then reads both as one sign-in.
+   * Absent from older servers.
+   */
+  correlationId?: string;
 }
 
 export interface RiskBrowsersOptions {
@@ -908,7 +1013,7 @@ export interface SetRecoveryVouchersOptions {
   vouchers: string[];
 }
 
-export interface StartRecoveryOptions {
+export interface StartRecoveryOptions extends RiskEvidenceOptions {
   externalUsername: string;
   /** The user's IP address (the risk engine and the vouchers see it). */
   clientIp?: string;
@@ -973,6 +1078,10 @@ export interface RecoveryStarted extends RecoveryCase {
   bindCode: string;
   /** Show it as a QR: the Touchque app on the new phone scans it. */
   bindUri: string;
+  /** "Why?" case code of the decision to start it (`K7P-2QX`); absent from older servers. */
+  caseCode?: string;
+  /** How risky the risk engine found the start (see {@link RiskLevel}); `reasons` says why the bar was raised. */
+  riskLevel?: RiskLevel;
 }
 
 export interface VetoRecoveryOptions {
@@ -1044,6 +1153,13 @@ export interface WebhookPayload {
   reason?: string;
   /** On SUCCESS: approved during a call (Vishing Shield); an `APPROVAL_RECONFIRMED` or `APPROVAL_REVOKED` event follows. */
   provisional?: boolean;
+  /**
+   * A login result: the request's score, a capped sum of the risk flags' weights (not a
+   * probability, and not comparable across flags). Read `riskLevel` instead.
+   */
+  riskScore?: number;
+  /** A login result: how risky the risk engine found the request (see {@link RiskLevel}); absent from older servers. */
+  riskLevel?: RiskLevel;
   [key: string]: unknown;
 }
 
@@ -1188,11 +1304,20 @@ export interface TouchqueErrorData {
   error?: string;
   message?: string;
   code?: string;
-  /** Offline sign: why a code was not approved (`invalid_code`, `locked`, `expired`, `used`, …). */
+  /**
+   * Why: an offline code that was not approved (`invalid_code`, `locked`, `expired`, `used`, …), or
+   * what lies behind `code`: `'action'` (one of your Touchque Actions) or `'risk'` for
+   * `passkey_required`, `'action'`, `'risk'`, `'geo_policy'`, `'access_policy'`… for `blocked`.
+   */
   reason?: string;
+  /**
+   * `POST /offline/totp/verify`: what refused the code (`'action'`, `'risk'` with `passkey_required`;
+   * `'action'`, `'geo_policy'`, `'access_policy'`, `'automated_client'` with `blocked`).
+   */
+  blockedBy?: string;
   /** Offline sign: wrong codes left before the challenge locks. */
   attemptsLeft?: number;
-  /** Seconds to wait before retrying (429 / 423). */
+  /** Seconds to wait before retrying (429 / 423, 503 `risk_unavailable`). */
   retryAfter?: number;
   /** "Why?" case code of a refusal (`K7P-2QX`), to show the user. */
   caseCode?: string;

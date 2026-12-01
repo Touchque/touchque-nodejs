@@ -22,7 +22,8 @@
 // errors and the default client. Import values from './index' only.
 
 import * as net from 'net';
-import { Touchque, setDefaultClient, type TouchqueLogger, type SetupContext, type SetupDevice, type SetupLocation } from './index';
+import { Touchque, setDefaultClient, ACTION_TYPE_CATEGORIES, type TouchqueLogger, type SetupContext, type SetupDevice, type SetupLocation } from './index';
+import type { RiskLevel } from './types';
 import type { TestingHooks } from './internal';
 import type { TransportCall, TransportAnswer } from './core/HttpClient';
 
@@ -46,6 +47,8 @@ export interface FakeApprovalRequest {
    * extend it. The fake never expires a request by time: call `expire()`.
    */
   expiresAt: string;
+  /** The risk level its answers carry (the fake's `riskLevel` when it was made). */
+  riskLevel: RiskLevel;
 }
 
 /** A first-time linking QR made through a FakeTouchque (`generateSecret`, `resetSecret`). */
@@ -79,6 +82,8 @@ export interface FakeTouchqueOptions {
   autoApprove?: boolean;
   /** Every push asks for the number `'47'` (default false). */
   numberMatch?: boolean;
+  /** The `riskLevel` the answers carry (default `'medium'` with `numberMatch`, else `'low'`). */
+  riskLevel?: RiskLevel;
   /** Where the SDK reports its own problems, as on a real client (`console`). Default: nothing is logged. */
   logger?: TouchqueLogger;
 }
@@ -158,6 +163,9 @@ function setupContextOf(s: FakeSetup): SetupContext | null {
  * it is made. `requests` lists the approval requests, `calls` every API call,
  * in order. The offline code is `'ABCD123'` and the time-based code `'123456'`.
  *
+ * Like the API, the answers carry `riskLevel` (`'low'` by default, `'medium'` with `numberMatch`,
+ * or the `riskLevel` you set; each request keeps its own) and every silent sign-in check a fresh
+ * `correlationId`.
  * `setups` lists the first-time QRs with the browser your app named for each
  * (`clientIp`, `userAgent`); `auth.validateSecret({ secret })` answers as the
  * API does for the phone that scanned one, with its `setupContext`.
@@ -173,6 +181,8 @@ export class FakeTouchque extends Touchque {
   autoApprove: boolean;
   /** Ask for the number `'47'` on every push. */
   numberMatch: boolean;
+  /** The `riskLevel` the answers carry; undefined: `'medium'` with `numberMatch`, else `'low'`. */
+  riskLevel: RiskLevel | undefined;
   /** How long a first-time QR works, in ms (5 minutes, like the API). */
   secretTtlMs = 300_000;
   /** `validateSecret` answers `setupContext: null`, as an older QR or a server before setup context does. */
@@ -193,6 +203,8 @@ export class FakeTouchque extends Touchque {
   /** When `validateSecret` first saw a secret's user linked: secret → ISO 8601. */
   readonly #usedAt = new Map<string, string>();
   #seq = 0;
+  /** Silent-check ids count on their own, so request ids number as before. */
+  #riskSeq = 0;
   /** What install() replaced, while installed. */
   #replaced: { client: Touchque | undefined } | null = null;
 
@@ -218,6 +230,7 @@ export class FakeTouchque extends Touchque {
     this.linkedByDefault = options.linked ?? true;
     this.autoApprove = options.autoApprove ?? false;
     this.numberMatch = options.numberMatch ?? false;
+    this.riskLevel = options.riskLevel;
     hooks().useTransport(this, (call) => this.#answer(call));
   }
 
@@ -316,9 +329,14 @@ export class FakeTouchque extends Touchque {
       id: `00000000-0000-4000-8000-${String(++this.#seq).padStart(12, '0')}`, user, type: String(b.type ?? ''),
       referenceId: b.referenceId ?? null, details: b.details ?? null, status: this.autoApprove ? 'CONFIRMED' : 'PENDING',
       challengeCode: number, consumed: false, confirmedVia: this.autoApprove ? 'DEVICE' : null, expiresAt: iso(Date.now() + 30_000),
+      riskLevel: this.#riskLevel(),
     };
     this.requests.push(r);
-    return ok({ message: 'Request sent', requestId: r.id, challengeCode: number, expiresAt: r.expiresAt, caseCode: 'K7P-2QX' });
+    return ok({ message: 'Request sent', requestId: r.id, challengeCode: number, expiresAt: r.expiresAt, caseCode: 'K7P-2QX', riskLevel: r.riskLevel });
+  }
+
+  #riskLevel(): RiskLevel {
+    return this.riskLevel ?? (this.numberMatch ? 'medium' : 'low');
   }
 
   /** What the status and the consume answers say about a request. */
@@ -334,7 +352,7 @@ export class FakeTouchque extends Touchque {
   #loginStatus(requestId: string): TransportAnswer {
     const r = this.#find(requestId);
     if (!r) return { status: 404, body: { code: 'not_found' } };
-    return ok({ status: r.status, consumed: r.consumed, expiresAt: r.expiresAt, ...this.#approval(r) });
+    return ok({ status: r.status, consumed: r.consumed, expiresAt: r.expiresAt, riskLevel: r.riskLevel, ...this.#approval(r) });
   }
 
   #loginConsume(requestId: string): TransportAnswer {
@@ -431,7 +449,7 @@ export class FakeTouchque extends Touchque {
     const number = follows?.challengeCode || (b.requireNumberMatch === true ? '47' : null);
     return ok({
       challengeId, qr: 'TQ2.fake', qrDataUrl: 'data:image/png;base64,OFFLINE', expiresAt: iso(Date.now() + 120_000), expiresInSeconds: 120,
-      totpAvailable: true, ...(number && { challengeCode: number }),
+      totpAvailable: true, caseCode: 'QRC-2QX', riskLevel: this.#riskLevel(), ...(number && { challengeCode: number }),
     });
   }
 
@@ -452,20 +470,30 @@ export class FakeTouchque extends Touchque {
   #offlineTotpVerify(b: Body): TransportAnswer {
     if (this.#rejected(b.requestId)) return { status: 410, body: { approved: false, reason: 'request_rejected' } };
     if (b.code !== this.totpCode) return { status: 401, body: { approved: false, reason: 'invalid_code' } };
-    return ok({ approved: true, externalUsername: b.externalUsername });
+    return ok({ approved: true, externalUsername: b.externalUsername, caseCode: 'TTP-2QX', riskLevel: this.#riskLevel() });
   }
 
   #riskCheck(b: Body): TransportAnswer {
-    // Silent sign-ins: the fake always asks the phone.
+    // Silent sign-ins: the fake always asks the phone. Every check has its own id: the push that
+    // follows may name it as its parentCorrelationId.
     const reason = b.browserProof
       ? { code: 'new_browser', text: 'This browser has not been approved on the phone for this account' }
       : { code: 'no_browser_key', text: 'No device-bound browser key was presented' };
-    return ok({ prompt: true, reasons: [reason], assurance: 'normal', silentMode: 'enforce', caseCode: 'CHK-2QX' });
+    const correlationId = `00000000-0000-4000-c000-${String(++this.#riskSeq).padStart(12, '0')}`;
+    return ok({ prompt: true, reasons: [reason], assurance: 'normal', silentMode: 'enforce', caseCode: 'CHK-2QX', correlationId });
   }
 
   #defineActionType(b: Body): TransportAnswer {
+    // The category, as the API checks it: omitted keeps it, null (or '') clears it, else one of the list.
+    let category = (this.#actionTypes.get(String(b.type))?.category as string | null | undefined) ?? null;
+    if (b.category !== undefined) {
+      const v = typeof b.category === 'string' ? b.category.trim().toLowerCase() : b.category;
+      if (v === null || v === '') category = null;
+      else if (typeof v === 'string' && (ACTION_TYPE_CATEGORIES as readonly string[]).includes(v)) category = v;
+      else return { status: 400, body: { code: 'invalid_request', field: 'category', error: `category must be one of ${ACTION_TYPE_CATEGORIES.join(', ')}, or null` } };
+    }
     const defined = {
-      id: `at-${++this.#seq}`, type: b.type, name: b.name, description: b.description || '', critical: Boolean(b.critical), active: true,
+      id: `at-${++this.#seq}`, type: b.type, name: b.name, description: b.description || '', critical: Boolean(b.critical), active: true, category,
     };
     this.#actionTypes.set(String(b.type), defined);
     return ok(defined);

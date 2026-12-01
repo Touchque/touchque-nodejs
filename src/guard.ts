@@ -10,6 +10,8 @@
 //                            without `enroll`, so the page keeps the QR it shows)
 //   no phone, enroll: false → 202 { state: 'enroll', reason: 'enrollment_off' }: final, no QR
 //   refused                → 403 / 408 / 423 / 429 { touchque: { state, reason?, retryAfter? } }
+//   unavailable            → 503 { touchque: { state: 'blocked', reason: 'unavailable', retryAfter?, caseCode? } }
+//                            (retryAfter and caseCode when the risk check gave no verdict: risk_unavailable)
 // Request headers the browser sends back:
 //   X-Touchque-Token       the token from the last response
 //   X-Touchque-Offline: 1  switch to offline approval (phone has no internet)
@@ -17,10 +19,13 @@
 //   X-Touchque-Code-Type: totp  the rolling time-based code)
 //   X-Touchque-Browser     the browser's device-bound key proof (silent sign-ins,
 //                          read only when the adapter's `silentSignIn` is on)
+//   X-Touchque-Device      the page's Device risk identification (the tag's
+//                          `touchque_request_id`; adapters that have the parsed
+//                          body read that field first)
 
 import { getDefaultClient, type Touchque } from './index';
 import type { LoginRequestDetails, TouchqueLogger } from './types';
-import { TouchqueAPIError, TouchqueConfigError, TouchqueNetworkError } from './errors';
+import { TouchqueAPIError, TouchqueConfigError, TouchqueNetworkError, TouchqueRiskUnavailableError } from './errors';
 import { detailsDigest } from './approvalProof';
 import {
   Approval, Step, StepState, GuardTokenClaims,
@@ -35,7 +40,21 @@ export const GUARD_HEADERS = {
   code: 'x-touchque-code',
   codeType: 'x-touchque-code-type',
   browser: 'x-touchque-browser',
+  device: 'x-touchque-device',
 } as const;
+
+/** The form or JSON field the Device risk tag fills with the page's identification. */
+export const DEVICE_RISK_FIELD = 'touchque_request_id';
+
+type MaybePromise<T> = T | Promise<T>;
+
+/**
+ * Where an adapter gets the page's Device risk identification (`deviceRisk` option): by default
+ * the `touchque_request_id` field of the parsed body (adapters that have one), then the
+ * `X-Touchque-Device` header. `false` forwards nothing; a function is your own source
+ * (null or undefined: the page carried none).
+ */
+export type DeviceRiskSource<Req> = false | ((req: Req) => MaybePromise<string | null | undefined>);
 
 const TOKEN_TTL_MS = 10 * 60 * 1000;
 /** A first-time QR this close to its expiry is replaced, not kept on screen. */
@@ -87,6 +106,20 @@ export interface GuardInput {
   /** For your Touchque Actions only (`event.context`). Never shown on the phone. */
   context?: Record<string, unknown>;
   /**
+   * The page's Device risk identification, as it came: the tag's `touchque_request_id` field or the
+   * `X-Touchque-Device` header. A new attempt sends it as `deviceRiskRequestId` (on the push and on
+   * the silent check); polls start nothing and send nothing. `''` says the page should have
+   * carried one and did not (measured only); undefined: the page has no tag.
+   */
+  deviceRisk?: string;
+  /**
+   * Your page can run the passkey step (`state: 'passkey_required'`, e.g. `@touchque/web` with
+   * `touchqueRouter` or `touchqueRelay` mounted): sent as `passkeyCapable`, so when Touchque's
+   * risk check asks for a phishing-resistant approval and the user has a passkey, the step is the
+   * passkey instead of a push. Default false.
+   */
+  passkeyCapable?: boolean;
+  /**
    * For relays with a rate limit. Called at most once, only when a poll on a
    * first-time QR token is about to start something instead of keeping the QR
    * (the phone is linked, or the QR expired or is gone), so the relay can charge
@@ -128,7 +161,7 @@ const STATUS: Record<StepState, number> = {
 export interface GuardResponse {
   status: number;
   /**
-   * `Cache-Control: no-store`; `Retry-After` on 423 and 429; on status 400 or
+   * `Cache-Control: no-store`; `Retry-After` on 423, 429 and a 503 that has `retryAfter`; on status 400 or
    * more `X-Touchque-State`, and `X-Touchque-Reason` when the step has a reason.
    */
   headers: Record<string, string>;
@@ -319,18 +352,36 @@ export async function runGuard(tq: Touchque | null | undefined, input: GuardInpu
     // Anything else (no/foreign token, enrollment finished, new attempt): start.
     const browserProof = typeof input.browserProof === 'string' && input.browserProof && input.browserProof.length <= MAX_BROWSER_PROOF
       ? input.browserProof : undefined;
+    const deviceRiskRequestId = typeof input.deviceRisk === 'string' ? input.deviceRisk : undefined;
+    // The silent check's correlationId: the push that follows is the same sign-in.
+    let parentCorrelationId: string | undefined;
     if (input.silentSignIn && browserProof) {
-      const silent = await silentApproval(r, { user, action, browserProof, ip: input.ip, userAgent: input.userAgent, silentSignIn: input.silentSignIn, context: input.context });
-      if (silent) return { status: 200, approved: silent };
+      const silent = await silentApproval(r, {
+        user, action, browserProof, ip: input.ip, userAgent: input.userAgent, silentSignIn: input.silentSignIn, context: input.context, deviceRiskRequestId,
+      });
+      if (silent.approved) return { status: 200, approved: silent.approved };
+      parentCorrelationId = silent.correlationId;
     }
     return issue(await start(r, action, {
       user, details: details.length ? details : undefined, referenceId: input.referenceId, ip: input.ip, userAgent: input.userAgent,
       enroll: input.enroll, browserProof, context: input.context,
+      deviceRiskRequestId, parentCorrelationId, passkeyCapable: input.passkeyCapable === true || undefined,
     }));
   } catch (err) {
     if (err instanceof TouchqueConfigError) {
       r.http.log.error(`[Touchque] ${err.message}`);
       return misconfigured();
+    }
+    if (err instanceof TouchqueRiskUnavailableError) {
+      // The risk check gave no verdict and the workspace refuses then: nothing reached the phone.
+      // Same answer as an outage, plus when to try again and the case code.
+      return {
+        status: 503,
+        body: {
+          touchque: { state: 'blocked', reason: 'unavailable', retryAfter: err.retryAfter, ...(err.caseCode && { caseCode: err.caseCode }) },
+          error: { code: 'unavailable', message: 'Two-factor approval is temporarily unavailable.' },
+        },
+      };
     }
     if (!(err instanceof TouchqueNetworkError) && !(err instanceof TouchqueAPIError && err.status >= 500)) {
       r.http.log.error(`[Touchque] approval failed: ${describeError(err)}`);
@@ -351,24 +402,31 @@ function misconfigured(): GuardResult {
  * Asks Touchque whether this known browser may sign in without the phone.
  * Fails closed: only an answer of exactly `prompt: false` approves; any error
  * (network, 4xx, 5xx, a server without silent sign-ins) means "ask as usual".
+ * Otherwise it returns the check's `correlationId`, for the push that follows.
  */
 async function silentApproval(
   r: ReturnType<typeof resources>,
-  q: { user: string; action: string; browserProof: string; ip?: string; userAgent?: string; silentSignIn: true | SilentSignInOptions; context?: Record<string, unknown> },
-): Promise<Approval | null> {
+  q: {
+    user: string; action: string; browserProof: string; ip?: string; userAgent?: string; silentSignIn: true | SilentSignInOptions;
+    context?: Record<string, unknown>; deviceRiskRequestId?: string;
+  },
+): Promise<{ approved: Approval | null; correlationId?: string }> {
   try {
     const maxAgeSeconds = typeof q.silentSignIn === 'object' ? q.silentSignIn.maxAgeSeconds : undefined;
     const res = await r.risk.check({
       externalUsername: q.user, type: q.action, clientIp: q.ip, userAgent: q.userAgent, browserProof: q.browserProof, maxAgeSeconds, context: q.context,
+      deviceRiskRequestId: q.deviceRiskRequestId,
     });
-    if (res.prompt !== false) return null;
+    if (res.prompt !== false) return { approved: null, correlationId: res.correlationId };
     return {
-      requestId: 'silent', user: q.user, action: q.action,
-      assurance: { phishingResistant: false, method: 'silent' }, confirmedVia: 'SILENT', approvalProof: null,
-      reasons: res.reasons,
+      approved: {
+        requestId: 'silent', user: q.user, action: q.action,
+        assurance: { phishingResistant: false, method: 'silent' }, confirmedVia: 'SILENT', approvalProof: null,
+        reasons: res.reasons,
+      },
     };
   } catch {
-    return null;
+    return { approved: null };
   }
 }
 
@@ -409,15 +467,53 @@ export function isStatusPoll(tq: Touchque | null | undefined, input: GuardInput)
   return Boolean(claims.rid) && (claims.st === 'waiting' || claims.st === 'passkey_required' || claims.st === 'offline');
 }
 
-/** Reads the guard headers from any headers object (Node IncomingHttpHeaders or Fetch Headers). */
+/**
+ * Reads the guard headers from any headers object (Node IncomingHttpHeaders or Fetch Headers).
+ * `deviceRisk` is the `X-Touchque-Device` header as it came (`''` included), else undefined;
+ * adapters then apply their `deviceRisk` options with deviceRiskInput().
+ */
 export function guardInputFromHeaders(get: (name: string) => string | undefined | null) {
   const offline = get(GUARD_HEADERS.offline);
+  const device = get(GUARD_HEADERS.device);
   return {
     token: get(GUARD_HEADERS.token) || undefined,
     offline: offline === '1' || offline === 'true',
     code: get(GUARD_HEADERS.code) || undefined,
     codeType: get(GUARD_HEADERS.codeType) || undefined,
+    deviceRisk: typeof device === 'string' ? device : undefined,
   };
+}
+
+/**
+ * The page's Device risk identification an adapter forwards (GuardInput.deviceRisk):
+ * - `source` false: none;
+ * - `source` a function: what it returns, a string only;
+ * - otherwise the first non-empty string of `found` (the parsed body field first, then the
+ *   header), else `''` when one of them was an empty string.
+ * With `required` (the route's pages always carry the tag), an identification that is absent
+ * becomes `''`: the page should have carried one (`device_identification_missing`, measured only).
+ */
+export async function deviceRiskInput<Req>(
+  req: Req,
+  source: DeviceRiskSource<Req> | undefined,
+  required: boolean | undefined,
+  found: () => unknown[],
+): Promise<string | undefined> {
+  if (source === false) return undefined;
+  let value: string | undefined;
+  if (typeof source === 'function') {
+    const own = await source(req);
+    value = typeof own === 'string' ? own : undefined;
+  } else {
+    const strings = found().filter((v): v is string => typeof v === 'string');
+    value = strings.find((v) => v !== '') ?? (strings.length ? '' : undefined);
+  }
+  return value === undefined && required === true ? '' : value;
+}
+
+/** The `touchque_request_id` field of a parsed form or JSON body, when the body is an object. */
+export function deviceRiskField(body: unknown): unknown {
+  return body && typeof body === 'object' && !Array.isArray(body) ? (body as Record<string, unknown>)[DEVICE_RISK_FIELD] : undefined;
 }
 
 /**
@@ -469,7 +565,7 @@ export async function respond(
   const retryAfter = body.touchque.retryAfter;
   const headers: Record<string, string> = {
     'Cache-Control': 'no-store',
-    ...((status === 423 || status === 429) && retryAfter && { 'Retry-After': String(retryAfter) }),
+    ...((status === 423 || status === 429 || status === 503) && retryAfter && { 'Retry-After': String(retryAfter) }),
     ...refusalHeaders(result),
   };
   return { status, headers, body: await answerBody(result, errorBody, log, replacer) };

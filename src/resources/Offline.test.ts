@@ -154,6 +154,90 @@ describe('Offline resource', () => {
     await expect(offline.verify({ challengeId: 'c1', code: 'AAAAAAA' })).rejects.toThrow('ECONNREFUSED');
   });
 
+  test('challenge() and verifyTotp() send the page\'s evidence like login.request and return caseCode, reasons and riskLevel', async () => {
+    const http = fakeHttp();
+    const offline = new Offline(http);
+    const evidence = { deviceRiskRequestId: `dre_${'c'.repeat(70)}`, deviceRisk: 'REPORT', clientSignals: 'cs1', securityChanges: { device: new Date('2026-11-22T09:30:00Z') }, context: { plan: 'pro' } };
+    const sent = { deviceRiskRequestId: `dre_${'c'.repeat(60)}`, deviceRisk: 'REPORT', clientSignals: 'cs1', securityChanges: { device: '2026-11-22T09:30:00.000Z' }, context: { plan: 'pro' } };
+    (http.post as any).mockResolvedValueOnce({
+      challengeId: 'c1', qr: 'TQ2.x', qrDataUrl: null, expiresAt: 't', expiresInSeconds: 120, totpAvailable: true, challengeCode: '47',
+      caseCode: 'K7P-2QX', reasons: [{ code: 'critical_action', text: 'The action is critical' }], riskLevel: 'medium',
+    });
+    const ch = await offline.challenge({ externalUsername: 'a@b.com', type: 'WITHDRAW', ...evidence });
+    expect(http.post).toHaveBeenLastCalledWith('/offline/challenge', { externalUsername: 'a@b.com', type: 'WITHDRAW', ...sent });
+    expect(ch).toMatchObject({ caseCode: 'K7P-2QX', riskLevel: 'medium', reasons: [{ code: 'critical_action' }] });
+
+    (http.post as any).mockResolvedValueOnce({ approved: true, externalUsername: 'a@b.com', caseCode: 'K7P-2QX', riskLevel: 'low' });
+    const ok = await offline.verifyTotp({ externalUsername: 'a@b.com', code: 'ABCDEFG', userAgent: 'UA', deviceRiskRequestId: '' });
+    expect(http.post).toHaveBeenLastCalledWith('/offline/totp/verify', { externalUsername: 'a@b.com', code: 'ABCDEFG', userAgent: 'UA', deviceRiskRequestId: '' });
+    expect(ok).toEqual({ approved: true, externalUsername: 'a@b.com', caseCode: 'K7P-2QX', riskLevel: 'low' });
+  });
+
+  test('the code\'s refusals name what refused it in blockedBy, as the API answers POST /offline/totp/verify', async () => {
+    const { apiError } = await import('../errors');
+    const http = fakeHttp();
+    const offline = new Offline(http);
+    const code = { externalUsername: 'a@b.com', code: '123456' };
+    (http.post as any).mockRejectedValueOnce(apiError(403, { code: 'passkey_required', reason: 'passkey_required', blockedBy: 'action', caseCode: 'REF-USE' }));
+    expect(await offline.verifyTotp(code)).toEqual({ approved: false, reason: 'passkey_required', detail: 'action', attemptsLeft: undefined, caseCode: 'REF-USE' });
+    (http.post as any).mockRejectedValueOnce(apiError(403, { code: 'passkey_required', reason: 'passkey_required', blockedBy: 'risk' }));
+    expect(await offline.verifyTotp(code)).toMatchObject({ approved: false, reason: 'passkey_required', detail: 'risk' });
+    (http.post as any).mockRejectedValueOnce(apiError(403, { reason: 'blocked', blockedBy: 'geo_policy' }));
+    expect(await offline.verifyTotp(code)).toEqual({ approved: false, reason: 'blocked', detail: 'geo_policy', attemptsLeft: undefined });
+    // The risk engine's own refusal names nothing.
+    (http.post as any).mockRejectedValueOnce(apiError(403, { reason: 'blocked' }));
+    expect(await offline.verifyTotp(code)).toEqual({ approved: false, reason: 'blocked', attemptsLeft: undefined });
+  });
+
+  test('a refusal in the API\'s error shape is the result\'s reason, with what lay behind it; risk_unavailable throws', async () => {
+    const { TouchqueRiskUnavailableError, apiError } = await import('../errors');
+    const http = fakeHttp();
+    const offline = new Offline(http);
+    const code = { externalUsername: 'a@b.com', code: 'ABCDEFG' };
+    (http.post as any).mockRejectedValueOnce(apiError(403, { code: 'passkey_required', reason: 'action', error: 'passkey_required', caseCode: 'REF-USE' }));
+    expect(await offline.verifyTotp(code)).toEqual({ approved: false, reason: 'passkey_required', detail: 'action', attemptsLeft: undefined, caseCode: 'REF-USE' });
+    (http.post as any).mockRejectedValueOnce(apiError(403, { code: 'passkey_required', reason: 'risk' }));
+    expect(await offline.verifyTotp(code)).toMatchObject({ approved: false, reason: 'passkey_required', detail: 'risk' });
+    (http.post as any).mockRejectedValueOnce(apiError(403, { code: 'phone_not_attested' }));
+    expect(await offline.verifyTotp(code)).toEqual({ approved: false, reason: 'phone_not_attested', attemptsLeft: undefined });
+    (http.post as any).mockRejectedValueOnce(apiError(403, { code: 'blocked', reason: 'action' }));
+    expect(await offline.verify({ challengeId: 'c1', code: 'AAAAAAA' })).toMatchObject({ approved: false, reason: 'blocked', detail: 'action' });
+    // The older shape keeps its reason; a code alone is still named.
+    (http.post as any).mockRejectedValueOnce(apiError(403, { reason: 'passkey_required' }));
+    expect(await offline.verifyTotp(code)).toEqual({ approved: false, reason: 'passkey_required', attemptsLeft: undefined });
+    (http.post as any).mockRejectedValueOnce(apiError(403, { code: 'some_new_refusal' }));
+    expect((await offline.verifyTotp(code)).reason).toBe('some_new_refusal');
+    (http.post as any).mockRejectedValueOnce(apiError(503, { code: 'risk_unavailable', retryAfter: 30, caseCode: 'REF-USE' }));
+    await expect(offline.verifyTotp(code)).rejects.toBeInstanceOf(TouchqueRiskUnavailableError);
+  });
+
+  test('against the fake API: the QR and the code carry the evidence, answer the risk level and refuse like the API', async () => {
+    const api = await startFakeApi();
+    try {
+      const ch = await api.client.offline.challenge({ externalUsername: 'a@b.com', type: 'SEND_MONEY', requireNumberMatch: true, deviceRiskRequestId: '', clientSignals: 'cs1' });
+      expect(api.calls.at(-1)!.body).toEqual({ externalUsername: 'a@b.com', type: 'SEND_MONEY', requireNumberMatch: true, deviceRiskRequestId: '', clientSignals: 'cs1' });
+      expect(ch).toMatchObject({ caseCode: 'QRC-2QX', riskLevel: 'low', challengeCode: '47', reasons: [{ code: 'critical_action' }] });
+      expect(await api.client.offline.verifyTotp({ externalUsername: 'a@b.com', code: '123456', deviceRiskRequestId: 'dre_x' })).toMatchObject({ approved: true, caseCode: 'TTP-2QX', riskLevel: 'low' });
+
+      // A passkey the risk check asks for refuses the QR and the code only where the page can run one (passkeyCapable).
+      api.opts.passkeyRequired = 'risk';
+      expect(await api.client.offline.verifyTotp({ externalUsername: 'a@b.com', code: '123456', passkeyCapable: true })).toMatchObject({ approved: false, reason: 'passkey_required', detail: 'risk' });
+      expect(api.calls.at(-1)!.body).toMatchObject({ passkeyCapable: true });
+      await expect(api.client.offline.challenge({ externalUsername: 'a@b.com', type: 'LOGIN', passkeyCapable: true })).rejects.toMatchObject({ status: 403, code: 'passkey_required', data: { reason: 'risk' } });
+      expect(await api.client.offline.verifyTotp({ externalUsername: 'a@b.com', code: '123456', passkeyCapable: false })).toMatchObject({ approved: true });
+      expect(api.calls.at(-1)!.body).not.toHaveProperty('passkeyCapable');
+      expect(await api.client.offline.challenge({ externalUsername: 'a@b.com', type: 'LOGIN' })).toMatchObject({ challengeCode: '47', reasons: [{ code: 'passkey_unavailable' }] });
+      api.opts.passkeyRequired = 'action';
+      expect(await api.client.offline.verifyTotp({ externalUsername: 'a@b.com', code: '123456' })).toMatchObject({ approved: false, reason: 'passkey_required', detail: 'action' });
+      api.opts = { phoneNotAttested: true };
+      expect(await api.client.offline.verifyTotp({ externalUsername: 'a@b.com', code: '123456' })).toMatchObject({ approved: false, reason: 'phone_not_attested' });
+      api.opts = { riskUnavailable: true };
+      await expect(api.client.offline.challenge({ externalUsername: 'a@b.com', type: 'LOGIN' })).rejects.toMatchObject({ name: 'TouchqueRiskUnavailableError', status: 503, retryAfter: 30, caseCode: 'REF-USE' });
+    } finally {
+      await api.close();
+    }
+  });
+
   test('verifyTotp() POSTs to /offline/totp/verify with the action type and maps refusals', async () => {
     const http = fakeHttp();
     const offline = new Offline(http);

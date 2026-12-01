@@ -245,6 +245,7 @@ export class HttpClient {
         message: data.message as string | undefined,
         code: data.code as string | undefined,
         reason: typeof data.reason === 'string' ? data.reason : undefined,
+        blockedBy: typeof data.blockedBy === 'string' ? data.blockedBy : undefined,
         attemptsLeft: typeof data.attemptsLeft === 'number' ? data.attemptsLeft : undefined,
         retryAfter: typeof data.retryAfter === 'number'
           ? data.retryAfter

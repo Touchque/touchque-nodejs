@@ -47,6 +47,37 @@ describe('error classes', () => {
   });
 });
 
+describe('risk-fit refusals', () => {
+  test('risk_unavailable is a retryable TouchqueRiskUnavailableError (still a TouchqueAPIError) with retryAfter', async () => {
+    const { apiError, TouchqueRiskUnavailableError, TouchqueErrorCodes } = await import('./errors');
+    const err = apiError(503, { code: 'risk_unavailable', error: 'risk_unavailable', retryAfter: 45, caseCode: 'REF-USE' });
+    expect(err).toBeInstanceOf(TouchqueRiskUnavailableError);
+    expect(err).toBeInstanceOf(TouchqueAPIError);
+    expect(err).toMatchObject({ status: 503, code: TouchqueErrorCodes.RISK_UNAVAILABLE, retryAfter: 45, retryable: true, caseCode: 'REF-USE', name: 'TouchqueRiskUnavailableError' });
+    expect((apiError(503, { code: 'risk_unavailable' }) as InstanceType<typeof TouchqueRiskUnavailableError>).retryAfter).toBe(30);
+    expect(apiError(503, { error: 'risk_unavailable', retryAfter: -1 })).toMatchObject({ retryAfter: 30 });
+    expect(apiError(503, { error: 'unavailable' })).not.toBeInstanceOf(TouchqueRiskUnavailableError);
+  });
+
+  test('the other refusals stay TouchqueAPIError with their code and reason', async () => {
+    const { apiError, TouchqueRiskUnavailableError, TouchqueErrorCodes } = await import('./errors');
+    expect(TouchqueErrorCodes).toEqual({
+      RISK_UNAVAILABLE: 'risk_unavailable', PHONE_NOT_ATTESTED: 'phone_not_attested', PASSKEY_REQUIRED: 'passkey_required',
+      BLOCKED: 'blocked', REQUESTED_BY_NOT_ALLOWED: 'requested_by_not_allowed',
+    });
+    const refusals: Array<[number, { code: string; reason?: string }]> = [
+      [403, { code: 'phone_not_attested' }], [403, { code: 'passkey_required', reason: 'action' }], [403, { code: 'blocked', reason: 'action' }], [400, { code: 'requested_by_not_allowed' }],
+    ];
+    for (const [status, data] of refusals) {
+      const err = apiError(status, data);
+      expect(err).toBeInstanceOf(TouchqueAPIError);
+      expect(err).not.toBeInstanceOf(TouchqueRiskUnavailableError);
+      expect(err.code).toBe(data.code);
+      expect(err.data.reason).toBe(data.reason);
+    }
+  });
+});
+
 describe('feature errors', () => {
   test('apiError picks the typed error for each feature code and keeps TouchqueAPIError for the rest', async () => {
     const { apiError, TouchqueFeatureError, TouchqueFeatureNotInPlanError, TouchqueFeatureReadOnlyError, TouchqueFeatureOffError } = await import('./errors');

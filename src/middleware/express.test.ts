@@ -554,6 +554,53 @@ describe('requireTouchque — no TQ_API_KEY / TQ_API_SECRET', () => {
   });
 });
 
+// Risk-fit: the page's Device risk identification and passkey capability.
+describe('requireTouchque — Device risk identification and passkeyCapable', () => {
+  const pushes = () => api.calls.filter((c) => c.path === '/login/request');
+  beforeEach(() => { api.linked.add('jane@acme.com'); });
+
+  test('the body field wins over the header; either alone is forwarded; nothing without both', async () => {
+    const { app } = partnerApp('LOGIN');
+    await send(app, { amount: 5, touchque_request_id: 'dre_body' }, { 'X-Touchque-Device': 'dre_header' });
+    await send(app, { amount: 5 }, { 'X-Touchque-Device': 'dre_header' });
+    await send(app, { amount: 5, touchque_request_id: 'dre_body' });
+    await send(app, { amount: 5, touchque_request_id: '' }, { 'X-Touchque-Device': 'dre_header' });
+    await send(app, { amount: 5 });
+    expect(pushes().map((c) => c.body.deviceRiskRequestId)).toEqual(['dre_body', 'dre_header', 'dre_body', 'dre_header', undefined]);
+    expect(pushes()[4].body).not.toHaveProperty('deviceRiskRequestId');
+    expect(pushes()[0].body).not.toHaveProperty('passkeyCapable');
+  });
+
+  test("a form field ('' included) is forwarded as it came, cut to 64", async () => {
+    const app = express();
+    app.use(express.urlencoded({ extended: false }));
+    app.post('/login', requireTouchque('LOGIN', { client: api.client, user: () => 'jane@acme.com' }), (_req, res) => res.json({ ok: true }));
+    await request(app).post('/login').type('form').send({ touchque_request_id: `dre_${'y'.repeat(70)}` });
+    await request(app).post('/login').type('form').send({ touchque_request_id: '' });
+    expect(pushes()[0].body.deviceRiskRequestId).toBe(`dre_${'y'.repeat(60)}`);
+    expect(pushes()[1].body.deviceRiskRequestId).toBe('');
+  });
+
+  test("deviceRiskRequired sends '' when absent; deviceRisk: false sends nothing; a resolver is the app's own source", async () => {
+    await send(partnerApp('LOGIN', { deviceRiskRequired: true }).app, { amount: 5 });
+    await send(partnerApp('LOGIN', { deviceRisk: false, deviceRiskRequired: true }).app, { amount: 5, touchque_request_id: 'dre_body' }, { 'X-Touchque-Device': 'dre_header' });
+    await send(partnerApp('LOGIN', { deviceRisk: (req: any) => req.body.myDevice }).app, { amount: 5, myDevice: 'dre_own', touchque_request_id: 'dre_body' });
+    await send(partnerApp('LOGIN', { deviceRisk: () => null, deviceRiskRequired: true }).app, { amount: 5, touchque_request_id: 'dre_body' });
+    expect(pushes()[0].body.deviceRiskRequestId).toBe('');
+    expect(pushes()[1].body).not.toHaveProperty('deviceRiskRequestId');
+    expect(pushes()[2].body.deviceRiskRequestId).toBe('dre_own');
+    expect(pushes()[3].body.deviceRiskRequestId).toBe('');
+  });
+
+  test('polls start nothing; passkeyCapable: true is sent with the push', async () => {
+    const { app } = partnerApp('LOGIN', { passkeyCapable: true });
+    const first = await send(app, { amount: 5, touchque_request_id: 'dre_body' });
+    expect(pushes()[0].body).toMatchObject({ deviceRiskRequestId: 'dre_body', passkeyCapable: true });
+    await send(app, { amount: 5, touchque_request_id: 'dre_body' }, { 'X-Touchque-Token': first.body.token });
+    expect(pushes()).toHaveLength(1);
+  });
+});
+
 describe('requireTouchque — 2FA setup context: the first-time QR names the request\'s browser', () => {
   test('req.ip (as `trust proxy` says) and the User-Agent, as the approval gets them; the renewed QR those of the poll', async () => {
     api.opts.secretTtlMs = 10_000; // within 15 s of its expiry: the next poll renews it

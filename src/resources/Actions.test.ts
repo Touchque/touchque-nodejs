@@ -5,7 +5,7 @@ import { describe, test, expect, beforeAll, afterAll } from 'vitest';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { Touchque, TouchqueConfigError, handlerToCode, type LoginRequestEvent, type LoginRequestApi } from '../index';
+import { Touchque, TouchqueConfigError, TouchqueAPIError, handlerToCode, ACTION_TYPE_CATEGORIES, type ActionTypeCategory, type LoginRequestEvent, type LoginRequestApi } from '../index';
 
 const vectors = JSON.parse(readFileSync(resolve(__dirname, '../../fixtures/actions-api-vectors.json'), 'utf8'));
 let fake: ChildProcess;
@@ -119,6 +119,28 @@ describe('actions helpers', () => {
     expect((await tq.actionTypes.list()).find((a) => a.type === 'PAYOUT')?.secondThought?.questions).toEqual(['someone_guiding', 'safe_account']);
     await tq.actionTypes.define('PAYOUT', { name: 'Payout', secondThought: null });
     expect((await lastCall()).body).toMatchObject({ secondThought: null });
+  });
+
+  test('an action type has a category; omitted keeps it, null clears it, an unknown one is refused', async () => {
+    expect(ACTION_TYPE_CATEGORIES).toEqual(['sign_in', 'payment', 'transfer', 'account', 'security', 'data_access', 'admin', 'other']);
+    const t = await tq.actionTypes.define('WIRE', { name: 'Wire', category: 'transfer' });
+    expect((await lastCall()).body).toEqual({ type: 'WIRE', name: 'Wire', category: 'transfer' });
+    const category: ActionTypeCategory | null | undefined = t.category;
+    expect(category).toBe('transfer');
+
+    await tq.actionTypes.define('WIRE', { name: 'Wire', critical: true });
+    expect((await lastCall()).body).not.toHaveProperty('category');
+    expect((await tq.actionTypes.list()).find((a) => a.type === 'WIRE')?.category).toBe('transfer');
+
+    const cleared = await tq.actionTypes.define('WIRE', { name: 'Wire', category: null });
+    expect((await lastCall()).body).toEqual({ type: 'WIRE', name: 'Wire', category: null });
+    expect(cleared.category).toBeNull();
+    expect((await tq.actionTypes.list()).find((a) => a.type === 'WIRE')?.category).toBeNull();
+
+    const err = await tq.actionTypes.define('WIRE', { name: 'Wire', category: 'shopping' as ActionTypeCategory }).catch((e) => e);
+    expect(err).toBeInstanceOf(TouchqueAPIError);
+    expect(err).toMatchObject({ status: 400, code: 'invalid_request', data: { field: 'category' } });
+    expect((await lastCall()).body).toMatchObject({ category: 'shopping' });
   });
 
   test('a look-alike destination comes back flagged', async () => {

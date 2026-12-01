@@ -310,3 +310,115 @@ describe('enroll: false says why', () => {
     expect(await api.client.start('LOGIN', { user: 'new@acme.com', enroll: false })).toEqual({ state: 'enroll', reason: 'enrollment_off' });
   });
 });
+
+// Risk-fit: the page's Device risk identification, the silent check's link and passkey capability.
+describe('Device risk identification, the silent-check link and passkeyCapable', () => {
+  const pushes = () => api.calls.filter((c) => c.path === '/login/request');
+  const DRE = 'dre_01JD0000000000000000000000';
+
+  test('runGuard: a new attempt sends it on the push (cut to 64); polls start nothing and send nothing', async () => {
+    const first = await runGuard(api.client, { user: 'jane@acme.com', action: 'LOGIN', deviceRisk: `dre_${'x'.repeat(80)}` });
+    expect(first.status).toBe(202);
+    expect(pushes()).toHaveLength(1);
+    expect(pushes()[0].body.deviceRiskRequestId).toBe(`dre_${'x'.repeat(60)}`);
+    expect(api.requests[0].deviceRiskRequestId).toHaveLength(64);
+    expect(pushes()[0].body).not.toHaveProperty('passkeyCapable');
+    expect(pushes()[0].body).not.toHaveProperty('parentCorrelationId');
+
+    const poll = await runGuard(api.client, { user: 'jane@acme.com', action: 'LOGIN', deviceRisk: DRE, token: first.body!.token });
+    expect(poll.body?.touchque.state).toBe('waiting');
+    expect(pushes()).toHaveLength(1);
+    expect(api.calls.filter((c) => c.method !== 'GET').map((c) => c.path)).toEqual(['/login/request']);
+  });
+
+  test("runGuard: '' is sent as it came; undefined sends nothing", async () => {
+    await runGuard(api.client, { user: 'jane@acme.com', action: 'LOGIN', deviceRisk: '' });
+    await runGuard(api.client, { user: 'jane@acme.com', action: 'LOGIN' });
+    expect(pushes()[0].body.deviceRiskRequestId).toBe('');
+    expect(pushes()[1].body).not.toHaveProperty('deviceRiskRequestId');
+  });
+
+  test('silent sign-ins: the check carries it, and the push after it names the check as its parent', async () => {
+    const first = await runGuard(api.client, { user: 'jane@acme.com', action: 'LOGIN', deviceRisk: DRE, silentSignIn: true, browserProof: 'proof-1' });
+    expect(first.status).toBe(202);
+    const check = api.calls.find((c) => c.path === '/risk/check')!;
+    expect(check.body).toMatchObject({ externalUsername: 'jane@acme.com', deviceRiskRequestId: DRE, browserProof: 'proof-1' });
+    const [correlationId] = [...api.parked.keys()];
+    expect(pushes()[0].body).toMatchObject({ deviceRiskRequestId: DRE, parentCorrelationId: correlationId });
+    expect(api.requests[0].parentCorrelationId).toBe(correlationId); // the API took it: parked for the same user
+
+    api.opts.silent = true;
+    const silent = await runGuard(api.client, { user: 'jane@acme.com', action: 'LOGIN', deviceRisk: DRE, silentSignIn: true, browserProof: 'proof-1' });
+    expect(silent.approved).toMatchObject({ confirmedVia: 'SILENT' });
+    expect(api.calls.filter((c) => c.path === '/risk/check').at(-1)!.body.deviceRiskRequestId).toBe(DRE);
+    expect(pushes()).toHaveLength(1);
+  });
+
+  test('passkeyCapable: sent only when true; with a passkey the risk check asks for, the step is the passkey', async () => {
+    api.opts.riskPasskey = true;
+    const without = await runGuard(api.client, { user: 'jane@acme.com', action: 'LOGIN' });
+    expect(without.body?.touchque).toMatchObject({ state: 'waiting', number: '47', reasons: [{ code: 'passkey_unavailable' }] });
+    expect(pushes()[0].body).not.toHaveProperty('passkeyCapable');
+
+    api.addPasskey('jane@acme.com');
+    const capable = await runGuard(api.client, { user: 'jane@acme.com', action: 'LOGIN', passkeyCapable: true });
+    expect(pushes()[1].body.passkeyCapable).toBe(true);
+    expect(capable.body?.touchque).toMatchObject({ state: 'passkey_required', reasons: [{ code: 'engine_passkey' }] });
+  });
+
+  test('risk_unavailable: 503 unavailable with retryAfter, caseCode and Retry-After; nothing is logged', async () => {
+    api.opts.riskUnavailable = true;
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const refused = await runGuard(api.client, { user: 'jane@acme.com', action: 'LOGIN', deviceRisk: DRE });
+      expect(refused).toEqual({
+        status: 503,
+        body: {
+          touchque: { state: 'blocked', reason: 'unavailable', retryAfter: 30, caseCode: 'REF-USE' },
+          error: { code: 'unavailable', message: 'Two-factor approval is temporarily unavailable.' },
+        },
+      });
+      const answer = await guardResponse(refused);
+      expect(answer.status).toBe(503);
+      expect(answer.headers['Retry-After']).toBe('30');
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  test('the offline QR forwards nothing: Touchque links the push it follows', async () => {
+    const first = await runGuard(api.client, { user: 'jane@acme.com', action: 'LOGIN', deviceRisk: DRE });
+    await runGuard(api.client, { user: 'jane@acme.com', action: 'LOGIN', deviceRisk: DRE, token: first.body!.token, offline: true });
+    const qr = api.calls.find((c) => c.path === '/offline/challenge')!;
+    expect(qr.body.requestId).toBe(api.requests[0].id);
+    expect(qr.body).not.toHaveProperty('deviceRiskRequestId');
+  });
+
+  test('withTouchque reads the X-Touchque-Device header only, never the body; deviceRiskRequired and deviceRisk: false', async () => {
+    const handler = vi.fn(async (req: Request) => Response.json({ body: await req.json() }));
+    const route = (extra: Record<string, unknown> = {}) => withTouchque('LOGIN', handler, { client: api.client, user: () => 'jane@acme.com', ...extra });
+    const req = (headers: Record<string, string> = {}) => new Request('http://app.test/t', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify({ touchque_request_id: 'dre_from_body' }),
+    });
+
+    const first = await route()(req({ 'X-Touchque-Device': DRE }));
+    expect(first.status).toBe(202);
+    expect(pushes()[0].body.deviceRiskRequestId).toBe(DRE);
+    await route()(req());
+    expect(pushes()[1].body).not.toHaveProperty('deviceRiskRequestId');
+    await route({ deviceRiskRequired: true })(req());
+    expect(pushes()[2].body.deviceRiskRequestId).toBe('');
+    await route({ deviceRisk: false, deviceRiskRequired: true })(req({ 'X-Touchque-Device': DRE }));
+    expect(pushes()[3].body).not.toHaveProperty('deviceRiskRequestId');
+    await route({ deviceRisk: (r: Request) => r.headers.get('x-own-device'), passkeyCapable: true })(req({ 'X-Touchque-Device': DRE, 'X-Own-Device': 'dre_own' }));
+    expect(pushes()[4].body).toMatchObject({ deviceRiskRequestId: 'dre_own', passkeyCapable: true });
+
+    // The handler still reads the body it was sent.
+    const token = ((await first.json()) as { token: string }).token;
+    api.approve(api.requests[0].id);
+    const done = await route()(req({ 'X-Touchque-Token': token, 'X-Touchque-Device': DRE }));
+    expect(await done.json()).toEqual({ body: { touchque_request_id: 'dre_from_body' } });
+    expect(pushes()).toHaveLength(5);
+  });
+});

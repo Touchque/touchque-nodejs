@@ -83,8 +83,15 @@ whether it is critical. Define each one once, in the dashboard (**Developers →
 or from code:
 
 ```typescript
-await tq.actionTypes.define('SEND_MONEY', { name: 'Send money', critical: true });
+await tq.actionTypes.define('SEND_MONEY', { name: 'Send money', critical: true, category: 'transfer' });
 ```
+
+`category` groups the action type's statistics (dashboard → **Action types → Statistics**): one of
+`ACTION_TYPE_CATEGORIES` (`sign_in`, `payment`, `transfer`, `account`, `security`, `data_access`,
+`admin`, `other`). Leave it out to keep the dashboard's, pass `null` to clear it; any other value is
+a `TouchqueAPIError` 400 `invalid_request` with `data.field === 'category'`. `list()` returns it as
+`category` (a string or `null`). Approval requests do not change: they name the action type, and the
+category comes from it.
 
 The guard refuses what is not ready. A name that is not defined is a setup error
 (`TouchqueConfigError`, "Unknown action …"): the guard answers 500 with `reason: 'misconfigured'`. A type
@@ -755,7 +762,69 @@ await tq.risk.forgetBrowsers({ externalUsername: user });                    // 
 ```
 
 Forget a user's browsers after a password reset or a "sign out everywhere". `risk.check` reads the answer fail-closed:
-`prompt` is `false` only when Touchque answered the boolean `false`.
+`prompt` is `false` only when Touchque answered the boolean `false`. With `login.request`, pass the check's
+`correlationId` as `parentCorrelationId` on the push that follows (see below).
+
+## Risk level, Device risk and one sign-in across calls
+
+**`riskLevel` instead of a score.** Approvals and decisions say how risky Touchque's risk engine found them in one
+word (`RiskLevel`): `low` (allowed without number matching), `medium` (number matching for a signal that is not a
+blind spot), `high` (a hard signal), `critical` (the engine refused it), `unknown` (the only friction is a blind
+spot, such as no usable address) or `unavailable` (no verdict). It is on `login.request`'s answer, `login.status`,
+the login-result webhooks, `webauthn.primaryVerify`, `offline.challenge`, `offline.verifyTotp` and
+`recovery.start`. `riskScore`, where an answer still has it, is a capped sum of the risk flags' weights, not a
+probability: compare `riskLevel`.
+
+**The page's Device risk identification.** With the Device risk tag on the page, the form carries
+`touchque_request_id`, or the request the `X-Touchque-Device` header. Pass it as it came as `deviceRiskRequestId`
+to `login.request`, `risk.check`, `offline.challenge`, `offline.verifyTotp`, `webauthn.primaryVerify` and
+`recovery.start`: it is sent whenever it is a string, cut to 64 characters. `''` says the page should have carried
+one and did not (`device_identification_missing`, measured only); leave it out on pages without the tag. The
+offline QR and code, passkey sign-in and recovery also take `clientSignals`, `deviceRisk`, `securityChanges` and
+`context`, as `login.request` does, so your workspace's access rules and Actions see the same evidence on every
+channel.
+
+**One sign-in across calls.** `risk.check` answers `correlationId`, and so does `webauthn.primaryVerify` when it
+asks for a step-up. Pass it as `parentCorrelationId` on the `login.request` that follows for the same user, within
+10 minutes: Touchque's risk engine then reads them as one sign-in (any other value is ignored). Set
+`passkeyCapable: true` when your page can run a passkey ceremony for the request: when the risk check asks for a
+phishing-resistant approval and the user has a passkey, the request then waits for the passkey
+(`requiresPasskey`) instead of a push.
+
+```typescript
+const deviceRiskRequestId = req.body.touchque_request_id ?? req.get('x-touchque-device');
+const pass = await tq.webauthn.primaryVerify({ attemptId, response, clientIp: req.ip, userAgent: req.get('user-agent'), deviceRiskRequestId });
+if (pass.requiresStepUp) {
+  const push = await tq.login.request({
+    externalUsername: pass.externalUsername, type: 'LOGIN', clientIp: req.ip, deviceRiskRequestId,
+    parentCorrelationId: pass.correlationId, passkeyCapable: true,
+  });
+  console.log(push.riskLevel, push.caseCode); // 'medium', 'K7P-2QX'
+}
+```
+
+**The one-liners do it for you.** `requireTouchque`, `touchqueRouter` and `touchqueRelay` forward the page's
+identification by themselves: the parsed body's `touchque_request_id` first, then the `X-Touchque-Device` header
+(`@touchque/web` sends it). `withTouchque` reads the header only, so your handler still gets the body. A new attempt
+sends it on the push and on the silent check (polls send nothing), and the push after a silent check is linked to
+it. `touchqueRouter` and `touchqueRelay` say they can run the passkey step (`passkeyCapable: true`); set
+`passkeyCapable: true` on `requireTouchque` or `withTouchque` when your page runs it (`@touchque/web` with one of
+them mounted). Passkey sign-in forwards the identification too; the offline routes need none (Touchque links the push
+the QR follows).
+
+```typescript
+app.post('/transfer', requireTouchque('SEND_MONEY', {
+  deviceRiskRequired: true,           // these pages always carry the tag: a missing identification is sent as ''
+  passkeyCapable: true,               // the page runs @touchque/web's passkey step (touchqueRouter mounted)
+}), handler);
+app.use('/touchque', touchqueRouter(tq, { getUserId, getLoginUser, deviceRisk: (req) => req.session.deviceRequestId }));
+withTouchque('SEND_MONEY', handler, { user, deviceRisk: false }); // forward nothing
+```
+
+**When the risk check cannot answer.** Your workspace decides (App user policy, "When the risk check cannot
+answer"): ask with number matching (the default), refuse critical actions, or refuse. A refusal is a
+`TouchqueRiskUnavailableError` (503 `risk_unavailable`): retryable after `retryAfter` seconds, with a `caseCode`.
+The silent check never refuses: it asks.
 
 ## Never Locked Out (lost, dead or new phone)
 
@@ -800,8 +869,9 @@ try {
 }
 ```
 
-`caseCode` is on `LoginRequestResponse`, `RiskCheckResult`, `TouchqueAPIError` and every step (the guard keeps it
-while it waits); `reasons` says why number matching or a passkey is needed, from a fixed list, never a score.
+`caseCode` is on `LoginRequestResponse`, `RiskCheckResult`, the answers of the offline QR and code, passkey sign-in
+and `recovery.start`, `TouchqueAPIError` and every step (the guard keeps it while it waits); `reasons` says why number
+matching or a passkey is needed, from a fixed list, never a score.
 
 ## Blocking `verify()` and number matching
 
@@ -1158,6 +1228,15 @@ test('a transfer waits for the approval on the phone', async () => {
 All SDK errors extend `TouchqueError`: `TouchqueAPIError`, `TouchqueNetworkError`,
 `TouchqueRejectedError`, `TouchqueTimeoutError`, `TouchqueWebhookSignatureError`,
 `TouchqueConfigError`, `TouchquePasskeyRequiredError`.
+
+Refusals to branch on are in `TouchqueErrorCodes` (`err.code`; `err.data.reason` says by what):
+`risk_unavailable` (503: the risk check could not answer and your workspace refuses then; a
+`TouchqueRiskUnavailableError`, still a `TouchqueAPIError`, with `retryable: true` and `retryAfter`),
+`phone_not_attested` (403: your workspace accepts only an attested phone here), `passkey_required` (403,
+`reason` `'action'`: one of your Touchque Actions, or `'risk'`: the risk check), `blocked` (403, `reason`
+`'action'`, `'risk'`, `'geo_policy'`, `'access_policy'`…) and `requested_by_not_allowed` (400: a platform-only
+field). `offline.verify()` and `offline.verifyTotp()` return these as `{ approved: false, reason, detail? }`
+(`detail`: what lay behind it), except `risk_unavailable`, which they throw.
 
 A feature your organization cannot use here answers 403 as a `TouchqueFeatureError` (still a `TouchqueAPIError`) with `feature` (`device_risk`, `ai_agents`…) and `reason`: `TouchqueFeatureNotInPlanError`, `TouchqueFeatureReadOnlyError` or `TouchqueFeatureOffError` — not in its plan (an owner or admin adds it in the Touchque dashboard), being turned off (reads work for 14 days, changes are refused) or switched off on this Touchque deployment.
 

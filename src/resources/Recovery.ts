@@ -23,6 +23,7 @@ import {
   StartRecoveryOptions,
   VetoRecoveryOptions,
 } from '../types';
+import { riskEvidenceBody } from './riskEvidence';
 
 /** A recovery still waiting for the new phone, the vouchers or the cooling-off. */
 export const isRecoveryOpen = (r: Pick<RecoveryCase, 'status'>): boolean => ['AWAITING_DEVICE', 'VOUCHING', 'COOLING'].includes(r.status);
@@ -46,10 +47,15 @@ export class Recovery {
   /**
    * Starts moving the user to a new phone. Call it only after the first
    * factor. Throws TouchqueAPIError with `code` `not_enough_vouchers`,
-   * `recovery_in_progress`, `blocked`, `frozen` or `rate_limited`.
+   * `recovery_in_progress`, `blocked` (`reason` `'risk'` or `'action'`),
+   * `frozen` or `rate_limited`, and `TouchqueRiskUnavailableError` (503
+   * `risk_unavailable`) when the risk check cannot answer and your workspace
+   * refuses then. Pass what the reset page sent (`deviceRiskRequestId`,
+   * `clientSignals`) as you would to `login.request`; the answer has
+   * `caseCode` and `riskLevel`.
    *
    * @example
-   * const r = await tq.recovery.start({ externalUsername: user, clientIp: req.ip, displayName: 'Ada' });
+   * const r = await tq.recovery.start({ externalUsername: user, clientIp: req.ip, displayName: 'Ada', deviceRiskRequestId: req.body.touchque_request_id });
    * showQr(r.bindUri); // the new phone scans it
    */
   async start(options: StartRecoveryOptions): Promise<RecoveryStarted> {
@@ -64,6 +70,7 @@ export class Recovery {
       ...(options.coolOffMinutes !== undefined && { coolOffMinutes: options.coolOffMinutes }),
       ...(options.details?.length && { details: options.details }),
       ...(options.noticeDetails?.length && { noticeDetails: options.noticeDetails }),
+      ...riskEvidenceBody(options),
     });
   }
 

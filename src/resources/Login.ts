@@ -14,18 +14,9 @@ import {
   WaitForApprovalResult,
   VerifyOptions,
   VerifyChallenge,
-  SecurityChanges,
 } from '../types';
 import { TouchqueTimeoutError, TouchqueRejectedError, TouchquePasskeyRequiredError } from '../errors';
-
-/** Dates go out as ISO 8601; strings and epoch milliseconds as given. */
-function securityChangesBody(changes: SecurityChanges): Record<string, string | number> {
-  const out: Record<string, string | number> = {};
-  for (const [kind, at] of Object.entries(changes)) {
-    if (at !== undefined && at !== null) out[kind] = at instanceof Date ? at.toISOString() : at;
-  }
-  return out;
-}
+import { deviceRiskRequestIdOf, securityChangesBody } from './riskEvidence';
 
 export class Login {
   constructor(private readonly http: HttpClient) {}
@@ -84,8 +75,19 @@ export class Login {
    *   type: 'LOGIN',
    *   browserProof: req.get('x-touchque-browser'),
    * });
+   *
+   * @example
+   * // The page's Device risk identification, and the silent check it follows
+   * const risk = await tq.risk.check({ externalUsername: user, deviceRiskRequestId: req.body.touchque_request_id });
+   * const response = await tq.login.request({
+   *   externalUsername: user,
+   *   type: 'LOGIN',
+   *   deviceRiskRequestId: req.body.touchque_request_id,
+   *   parentCorrelationId: risk.correlationId,
+   * });
    */
   async request(options: LoginRequestOptions): Promise<LoginRequestResponse> {
+    const deviceRiskRequestId = deviceRiskRequestIdOf(options.deviceRiskRequestId);
     return this.http.post<LoginRequestResponse>('/login/request', {
       externalUsername: options.externalUsername,
       type: options.type,
@@ -102,7 +104,9 @@ export class Login {
       ...(options.browserProof && { browserProof: options.browserProof }),
       ...(options.clientSignals && { clientSignals: options.clientSignals }),
       ...(options.deviceRisk && { deviceRisk: options.deviceRisk }),
-      ...(options.deviceRiskRequestId && { deviceRiskRequestId: options.deviceRiskRequestId }),
+      ...(deviceRiskRequestId !== undefined && { deviceRiskRequestId }),
+      ...(options.parentCorrelationId && { parentCorrelationId: options.parentCorrelationId }),
+      ...(options.passkeyCapable === true && { passkeyCapable: true }),
       ...(options.context && { context: options.context }),
       ...(options.securityChanges && { securityChanges: securityChangesBody(options.securityChanges) }),
       ...(options.destination && { destination: options.destination }),

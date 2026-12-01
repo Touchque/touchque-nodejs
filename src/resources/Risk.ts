@@ -19,13 +19,17 @@ import {
   RiskCheckResult,
   RiskReason,
 } from '../types';
+import { deviceRiskRequestIdOf } from './riskEvidence';
 
 const ASSURANCE = new Set(['high', 'normal', 'low']);
+/** A correlation id Touchque accepts back as `parentCorrelationId`. */
+const CORRELATION_ID = /^[A-Za-z0-9._:-]{8,128}$/;
 
 /**
  * Reads a `POST /risk/check` answer, failing closed: `prompt` is false ONLY
  * when the answer says exactly `prompt: false` (a boolean). Malformed
  * `reasons` become `[]`, and an unknown or missing `assurance` is `'normal'`.
+ * `correlationId` is kept only when it has the shape Touchque accepts back.
  */
 export function parseRiskCheck(raw: unknown): RiskCheckResult {
   const body = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
@@ -44,6 +48,7 @@ export function parseRiskCheck(raw: unknown): RiskCheckResult {
     assurance: typeof body.assurance === 'string' && ASSURANCE.has(body.assurance) ? (body.assurance as RiskCheckResult['assurance']) : 'normal',
     silentMode: body.silentMode === 'shadow' ? 'shadow' : 'enforce',
     ...(typeof body.caseCode === 'string' && { caseCode: body.caseCode }),
+    ...(typeof body.correlationId === 'string' && CORRELATION_ID.test(body.correlationId) && { correlationId: body.correlationId }),
   };
 }
 
@@ -58,10 +63,12 @@ export class Risk {
    * const browserProof = req.get('x-touchque-browser');
    * const risk = await tq.risk.check({ externalUsername: user, browserProof, clientIp: req.ip });
    * if (!risk.prompt) return signIn(user); // known browser, nothing new
-   * await tq.login.request({ externalUsername: user, type: 'LOGIN', browserProof });
+   * // The push that follows is the same sign-in: link it to the check.
+   * await tq.login.request({ externalUsername: user, type: 'LOGIN', browserProof, parentCorrelationId: risk.correlationId });
    */
   async check(options: RiskCheckOptions): Promise<RiskCheckResult> {
     if (!options?.externalUsername) throw new TouchqueConfigError('risk.check() needs the user (externalUsername)');
+    const deviceRiskRequestId = deviceRiskRequestIdOf(options.deviceRiskRequestId);
     const raw = await this.http.post<unknown>('/risk/check', {
       externalUsername: options.externalUsername,
       ...(options.type && { type: options.type }),
@@ -70,7 +77,7 @@ export class Risk {
       ...(options.browserProof && { browserProof: options.browserProof }),
       ...(options.clientSignals && { clientSignals: options.clientSignals }),
       ...(options.deviceRisk && { deviceRisk: options.deviceRisk }),
-      ...(options.deviceRiskRequestId && { deviceRiskRequestId: options.deviceRiskRequestId }),
+      ...(deviceRiskRequestId !== undefined && { deviceRiskRequestId }),
       ...(options.maxAgeSeconds !== undefined && { maxAgeSeconds: options.maxAgeSeconds }),
       ...(options.context && { context: options.context }),
     });

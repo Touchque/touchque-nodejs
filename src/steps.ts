@@ -95,6 +95,16 @@ export interface StartOptions {
   browserProof?: string;
   /** For your Touchque Actions only (`event.context`): roles, plan, amount… Never shown on the phone. */
   context?: Record<string, unknown>;
+  /**
+   * The page's Device risk identification, as it came (`touchque_request_id` or `X-Touchque-Device`):
+   * sent as `deviceRiskRequestId` whenever it is a string (`''` says the page should have carried
+   * one and did not), cut to 64 characters.
+   */
+  deviceRiskRequestId?: string;
+  /** The silent check (or passkey step-up) this push follows: its `correlationId`. */
+  parentCorrelationId?: string;
+  /** Your page can run the passkey step (`state: 'passkey_required'`) for this request. */
+  passkeyCapable?: boolean;
 }
 
 export interface Approval {
@@ -138,7 +148,11 @@ export function normalizeDetails(details?: LoginRequestDetails): Array<{ label: 
 const codeOf = (err: unknown): string | undefined =>
   err instanceof TouchqueAPIError ? (err.code || (err.data as { error?: string })?.error) : undefined;
 
-/** Starts an approval for `action` — never waits. */
+/**
+ * Starts an approval for `action` — never waits. Throws TouchqueRiskUnavailableError (retryable,
+ * `retryAfter`, `caseCode`) when the risk check gave no verdict and the workspace refuses then;
+ * the guards answer it as 503 `unavailable` with `retryAfter`.
+ */
 export async function start(r: Resources, action: string, opts: StartOptions): Promise<Step> {
   if (!opts?.user) throw new TouchqueConfigError('start() needs the user id (options.user)');
   const details = normalizeDetails(opts.details);
@@ -152,6 +166,9 @@ export async function start(r: Resources, action: string, opts: StartOptions): P
       details: details.length ? details : undefined,
       browserProof: opts.browserProof,
       context: opts.context,
+      deviceRiskRequestId: opts.deviceRiskRequestId,
+      parentCorrelationId: opts.parentCorrelationId,
+      passkeyCapable: opts.passkeyCapable,
     });
     const canary = res.canary && typeof res.canary.url === 'string' ? { canary: { url: res.canary.url } } : {};
     const why = whyOf(res);

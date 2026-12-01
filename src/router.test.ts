@@ -599,6 +599,49 @@ describe('touchqueRouter — adding a passkey', () => {
   });
 });
 
+// Risk-fit: the page's Device risk identification, the silent-check link and passkey capability.
+describe('touchqueRouter — Device risk identification and passkeyCapable', () => {
+  let api: FakeApi;
+  beforeEach(async () => { api = await startFakeApi(); api.linked.add('user@example.com'); });
+  afterEach(async () => { await api.close(); });
+  const pushes = () => api.calls.filter((c) => c.path === '/login/request');
+
+  test('POST /login: the body field wins over the header, passkeyCapable is true, polls send nothing', async () => {
+    const app = appWithRouter(api.client, { rateLimit: false });
+    const first = await request(app).post('/touchque/login').set('X-Touchque-Device', 'dre_header').send({ externalUsername: 'user@example.com', touchque_request_id: 'dre_body' });
+    expect(pushes()[0].body).toMatchObject({ deviceRiskRequestId: 'dre_body', passkeyCapable: true });
+    await request(app).post('/touchque/login').set('X-Touchque-Token', first.body.token).send({ externalUsername: 'user@example.com' });
+    expect(pushes()).toHaveLength(1);
+    await request(app).post('/touchque/login').set('X-Touchque-Device', 'dre_header').send({ externalUsername: 'user@example.com' });
+    expect(pushes()[1].body.deviceRiskRequestId).toBe('dre_header');
+  });
+
+  test("deviceRiskRequired sends ''; deviceRisk: false sends nothing", async () => {
+    await request(appWithRouter(api.client, { rateLimit: false, deviceRiskRequired: true })).post('/touchque/login').send({ externalUsername: 'user@example.com' });
+    await request(appWithRouter(api.client, { rateLimit: false, deviceRisk: false })).post('/touchque/login').set('X-Touchque-Device', 'dre_header').send({ externalUsername: 'user@example.com' });
+    expect(pushes()[0].body.deviceRiskRequestId).toBe('');
+    expect(pushes()[1].body).not.toHaveProperty('deviceRiskRequestId');
+  });
+
+  test('silent sign-ins: the check carries it and the push names the check as its parent', async () => {
+    const app = appWithRouter(api.client, { rateLimit: false, silentSignIn: true });
+    await request(app).post('/touchque/login').set('X-Touchque-Browser', 'proof-1').send({ externalUsername: 'user@example.com', touchque_request_id: 'dre_body' });
+    expect(api.calls.find((c) => c.path === '/risk/check')!.body.deviceRiskRequestId).toBe('dre_body');
+    const [correlationId] = [...api.parked.keys()];
+    expect(pushes()[0].body).toMatchObject({ deviceRiskRequestId: 'dre_body', parentCorrelationId: correlationId });
+  });
+
+  test('passkey sign-in forwards it with the address and browser', async () => {
+    const credential = api.addPasskey('user@example.com');
+    const app = appWithRouter(api.client, { rateLimit: false });
+    const { body } = await request(app).post('/touchque/passkey/authenticate/options').send({});
+    const res = await request(app).post('/touchque/passkey/authenticate/verify').set('User-Agent', 'UA/1').set('X-Touchque-Device', 'dre_header')
+      .send({ attemptId: body.attemptId, response: { id: credential } });
+    expect(res.status).toBe(200);
+    expect(api.calls.find((c) => c.path === '/webauthn/authenticate/primary/verify')!.body).toMatchObject({ deviceRiskRequestId: 'dre_header', userAgent: 'UA/1' });
+  });
+});
+
 describe('touchqueRouter — 2FA setup context: POST /enroll/start names the browser as POST /login does', () => {
   const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15';
   const browserOf = (body: Record<string, unknown>) => ({ clientIp: body.clientIp, userAgent: body.userAgent });

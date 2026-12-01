@@ -14,7 +14,7 @@ import type { LoginRequestDetails } from './types';
 import type { Approval } from './steps';
 import {
   runGuard, guardInputFromHeaders, silentInputFromHeaders, SilentSignInOptions, GuardRefusal, GuardResult,
-  adapterClient, withoutClient, respond,
+  adapterClient, withoutClient, respond, deviceRiskInput, DeviceRiskSource, GUARD_HEADERS,
 } from './guard';
 import { logOf } from './internal';
 
@@ -60,6 +60,24 @@ export interface WithTouchqueOptions {
    */
   silentSignIn?: boolean | SilentSignInOptions;
   /**
+   * The page's Device risk identification. Default: the `X-Touchque-Device` header
+   * (`@touchque/web` sends it), forwarded as it came on a new attempt (the push and the silent
+   * check). The body is never read here, so your handler still can: to forward a form's
+   * `touchque_request_id`, read it yourself (a function here). `false` forwards nothing.
+   */
+  deviceRisk?: DeviceRiskSource<Request>;
+  /**
+   * This route's pages always carry the Device risk tag: a request without the identification
+   * is sent as `''` (`device_identification_missing`, measured only). Default false.
+   */
+  deviceRiskRequired?: boolean;
+  /**
+   * Your page runs the passkey step (`@touchque/web` with `touchqueRelay` mounted, so
+   * `passkeys.approveLogin` works): when Touchque's risk check asks for a phishing-resistant
+   * approval and the user has a passkey, the step is the passkey instead of a push. Default false.
+   */
+  passkeyCapable?: boolean;
+  /**
    * Your app's own error shape for every answer of status 400 or more (401,
    * 403, 408, 423, 429, 500, 503); never for a 202 step or an approval. Gets
    * `{ status, code, message, touchque }`. What encodes to a JSON object (a
@@ -98,11 +116,13 @@ export function withTouchque<Ctx = unknown>(
       // No TQ_API_KEY / TQ_API_SECRET: a JSON answer, never a throw.
       result = withoutClient(await options.user(req));
     } else {
-      const [user, details, referenceId, context] = await Promise.all([
+      const [user, details, referenceId, context, deviceRisk] = await Promise.all([
         options.user(req),
         options.details ? options.details(req) : undefined,
         options.referenceId ? options.referenceId(req) : undefined,
         options.context ? options.context(req) : undefined,
+        // Header only: reading the body would consume it before the handler.
+        deviceRiskInput(req, options.deviceRisk, options.deviceRiskRequired, () => [req.headers.get(GUARD_HEADERS.device)]),
       ]);
       const ip = options.ip ? options.ip(req) : forwardedFor(req, options.trustedProxyHops ?? 0);
       result = await runGuard(client, {
@@ -115,6 +135,8 @@ export function withTouchque<Ctx = unknown>(
         userAgent: req.headers.get('user-agent') ?? undefined,
         ...guardInputFromHeaders((name) => req.headers.get(name)),
         ...silentInputFromHeaders(options.silentSignIn, (name) => req.headers.get(name)),
+        deviceRisk,
+        passkeyCapable: options.passkeyCapable === true,
       });
     }
     if (result.approved) {

@@ -83,6 +83,27 @@ describe('FakeTouchque', () => {
     expect(() => tq.approve('nope')).toThrow('FakeTouchque: no approval request nope');
   });
 
+  test('riskLevel on the push, its status and the offline answers; each silent check has its own correlationId', async () => {
+    const tq = new FakeTouchque();
+    const sent = await tq.login.request({ externalUsername: 'jane@acme.com', type: 'LOGIN' });
+    expect(sent.riskLevel).toBe('low');
+    expect((await tq.login.status(sent.requestId)).riskLevel).toBe('low');
+    tq.numberMatch = true;
+    expect((await tq.login.request({ externalUsername: 'jane@acme.com', type: 'LOGIN' })).riskLevel).toBe('medium');
+    tq.riskLevel = 'high';
+    const qr = await tq.offline.challenge({ externalUsername: 'jane@acme.com', type: 'LOGIN' });
+    expect(qr).toMatchObject({ caseCode: 'QRC-2QX', riskLevel: 'high' });
+    expect(await tq.offline.verifyTotp({ externalUsername: 'jane@acme.com', type: 'LOGIN', code: tq.totpCode }))
+      .toMatchObject({ approved: true, caseCode: 'TTP-2QX', riskLevel: 'high' });
+    expect((await tq.login.status(sent.requestId)).riskLevel).toBe('low'); // each request keeps its own
+    expect(new FakeTouchque({ riskLevel: 'critical' }).riskLevel).toBe('critical');
+
+    const a = await tq.risk.check({ externalUsername: 'jane@acme.com', browserProof: 'p' });
+    const b = await tq.risk.check({ externalUsername: 'jane@acme.com', browserProof: 'p' });
+    expect(a.correlationId).toMatch(/^[A-Za-z0-9._:-]{8,128}$/);
+    expect(b.correlationId).not.toBe(a.correlationId);
+  });
+
   test('autoApprove: the first request still answers 202, the next one runs the route', async () => {
     const tq = new FakeTouchque({ autoApprove: true });
     const app = makeApp(tq);
@@ -184,7 +205,12 @@ describe('FakeTouchque', () => {
     expect(byTotp.body.touchque.confirmedVia).toBe('OFFLINE_TOTP');
 
     await tq.actionTypes.define('EXPORT', { name: 'Export data', critical: true });
-    expect((await tq.actionTypes.list())[0]).toMatchObject({ type: 'EXPORT', name: 'Export data', critical: true, active: true });
+    expect((await tq.actionTypes.list())[0]).toMatchObject({ type: 'EXPORT', name: 'Export data', critical: true, active: true, category: null });
+    expect((await tq.actionTypes.define('EXPORT', { name: 'Export data', category: 'data_access' })).category).toBe('data_access');
+    expect((await tq.actionTypes.define('EXPORT', { name: 'Export data' })).category).toBe('data_access');
+    expect((await tq.actionTypes.define('EXPORT', { name: 'Export data', category: null })).category).toBeNull();
+    await expect(tq.actionTypes.define('EXPORT', { name: 'Export data', category: 'shopping' as never }))
+      .rejects.toMatchObject({ name: 'TouchqueAPIError', status: 400, data: { field: 'category' } });
     await expect(tq.recovery.list({ open: true })).rejects.toMatchObject({ name: 'TouchqueAPIError', status: 404 });
     expect(tq.calls.at(-1)).toEqual({ method: 'GET', path: '/recovery', body: {} });
   });

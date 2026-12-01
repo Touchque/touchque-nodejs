@@ -1,5 +1,5 @@
 import { describe, test, expect, vi } from 'vitest';
-import { Risk } from './Risk';
+import { Risk, parseRiskCheck } from './Risk';
 import { TouchqueConfigError } from '../errors';
 import type { HttpClient } from '../core/HttpClient';
 
@@ -25,6 +25,24 @@ describe('Risk resource', () => {
       externalUsername: 'a@b.com', type: 'LOGIN', clientIp: '203.0.113.7', userAgent: 'UA', browserProof: 'eyJ2IjoxfQ', maxAgeSeconds: 0,
     });
     expect(res).toEqual({ prompt: false, reasons: [{ code: 'known_browser', text: 't' }], assurance: 'high', silentMode: 'enforce' });
+  });
+
+  test('check() sends deviceRiskRequestId whenever it is a string (\'\' included, cut to 64) and returns the check\'s correlationId', async () => {
+    const http = fakeHttp();
+    (http.post as any).mockResolvedValue({ prompt: true, reasons: [], assurance: 'normal', silentMode: 'enforce', correlationId: '6f1c2a40-0b7e-4c55-9a43-9b1f2d3e4c5d' });
+    const risk = new Risk(http);
+    const res = await risk.check({ externalUsername: 'a@b.com', deviceRiskRequestId: '' });
+    expect(http.post).toHaveBeenLastCalledWith('/risk/check', { externalUsername: 'a@b.com', deviceRiskRequestId: '' });
+    expect(res.correlationId).toBe('6f1c2a40-0b7e-4c55-9a43-9b1f2d3e4c5d');
+    await risk.check({ externalUsername: 'a@b.com', deviceRiskRequestId: 'd'.repeat(80) });
+    expect((http.post as any).mock.calls.at(-1)[1].deviceRiskRequestId).toHaveLength(64);
+  });
+
+  test('parseRiskCheck() keeps a correlationId only in the shape Touchque takes back as parentCorrelationId', () => {
+    expect(parseRiskCheck({ prompt: true, correlationId: 'sso-1234:ab.c_d' }).correlationId).toBe('sso-1234:ab.c_d');
+    for (const bad of ['short', 'has space 12345', 'x'.repeat(129), 42, null]) {
+      expect(parseRiskCheck({ prompt: true, correlationId: bad })).not.toHaveProperty('correlationId');
+    }
   });
 
   test('browsers() GETs with the user as a query parameter; forgetBrowsers() sends the thumbprint only when given', async () => {

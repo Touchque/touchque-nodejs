@@ -83,8 +83,54 @@ export class TouchqueFeatureOffError extends TouchqueFeatureError {
   }
 }
 
-/** The API error for an answer: a TouchqueFeatureError subclass for the three feature codes, else TouchqueAPIError. */
+/**
+ * `code` values of refusals a risk-aware integration branches on (`TouchqueAPIError.code`, and the
+ * `reason` of an offline code that was not approved). Others exist: treat a code you do not know as
+ * a refusal. New codes are added in minor versions.
+ */
+export const TouchqueErrorCodes = {
+  /**
+   * 503: Touchque's risk check could not answer and your workspace's setting for that
+   * (`riskCheckUnavailable`) refuses this sign-in. Retryable: `TouchqueRiskUnavailableError`.
+   */
+  RISK_UNAVAILABLE: 'risk_unavailable',
+  /** 403: your workspace accepts only a phone that proved it runs the genuine app (attestation) here. */
+  PHONE_NOT_ATTESTED: 'phone_not_attested',
+  /** 403: only a passkey may approve this; `reason` `'action'` (one of your Touchque Actions) or `'risk'` (the risk check). */
+  PASSKEY_REQUIRED: 'passkey_required',
+  /** 403: refused; `reason` says by what: `'action'` (one of your Touchque Actions), `'risk'`, `'geo_policy'`, `'access_policy'`, `'provisional'`… */
+  BLOCKED: 'blocked',
+  /** 400: `requestedBy` is for Touchque's own platform only; the SDKs never send it. */
+  REQUESTED_BY_NOT_ALLOWED: 'requested_by_not_allowed',
+} as const;
+
+/**
+ * Touchque's risk check could not answer and your workspace's "When the risk check cannot
+ * answer" setting (`riskCheckUnavailable`: refuse, or refuse for critical actions) refuses this
+ * sign-in (HTTP 503 `risk_unavailable`). Nothing was sent to the phone. Retryable: try again after
+ * `retryAfter` seconds; show `caseCode` if it keeps happening. Extends TouchqueAPIError.
+ */
+export class TouchqueRiskUnavailableError extends TouchqueAPIError {
+  /** Seconds to wait before trying again (the API's `retryAfter`, else 30). */
+  public readonly retryAfter: number;
+  /** Always true: the same call can succeed once the risk check answers again. */
+  public readonly retryable = true;
+
+  constructor(status: number, data: TouchqueErrorData) {
+    super(status, data);
+    this.name = 'TouchqueRiskUnavailableError';
+    this.retryAfter = typeof data.retryAfter === 'number' && Number.isFinite(data.retryAfter) && data.retryAfter > 0 ? data.retryAfter : 30;
+  }
+}
+
+/**
+ * The API error for an answer: TouchqueRiskUnavailableError for `risk_unavailable`, a
+ * TouchqueFeatureError subclass for the three feature codes, else TouchqueAPIError.
+ */
 export function apiError(status: number, data: TouchqueErrorData): TouchqueAPIError {
+  if (data.code === TouchqueErrorCodes.RISK_UNAVAILABLE || data.error === TouchqueErrorCodes.RISK_UNAVAILABLE) {
+    return new TouchqueRiskUnavailableError(status, data);
+  }
   switch (data.error) {
     case 'feature_not_in_plan': return new TouchqueFeatureNotInPlanError(status, data);
     case 'feature_read_only': return new TouchqueFeatureReadOnlyError(status, data);

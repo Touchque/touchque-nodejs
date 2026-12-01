@@ -142,6 +142,28 @@ describe('WebAuthn resource', () => {
     expect(result.requiresStepUp).toBe(true);
   });
 
+  test('primaryVerify() sends the end user\'s address, browser and page evidence; a step-up names its correlationId', async () => {
+    const http = fakeHttp();
+    (http.post as any).mockResolvedValue({
+      success: false, requiresStepUp: true, externalUsername: 'a@b.com', riskScore: 0.5, riskLevel: 'medium',
+      correlationId: '0c9a5d2e-7f41-4b8a-9d55-1e2f3a4b5c6d', caseCode: 'K7P-2QX', reasons: [{ code: 'new_country', text: 'A country this user has not signed in from' }],
+    });
+    const wa = new WebAuthn(http);
+
+    const result = await wa.primaryVerify({
+      attemptId: 'att_1', response: { id: 'x' }, clientIp: '203.0.113.7', userAgent: 'UA', deviceRiskRequestId: `dre_${'b'.repeat(70)}`,
+      clientSignals: 'cs1', deviceRisk: 'REPORT', securityChanges: { password: new Date('2026-11-20T08:00:00Z'), mfa: 1763625600000 }, context: { plan: 'pro' },
+    });
+
+    expect(http.post).toHaveBeenCalledWith('/webauthn/authenticate/primary/verify', {
+      attemptId: 'att_1', response: { id: 'x' }, clientIp: '203.0.113.7', userAgent: 'UA', deviceRiskRequestId: `dre_${'b'.repeat(60)}`,
+      clientSignals: 'cs1', deviceRisk: 'REPORT', securityChanges: { password: '2026-11-20T08:00:00.000Z', mfa: 1763625600000 }, context: { plan: 'pro' },
+    });
+    expect(result).toMatchObject({ requiresStepUp: true, riskLevel: 'medium', correlationId: '0c9a5d2e-7f41-4b8a-9d55-1e2f3a4b5c6d', caseCode: 'K7P-2QX' });
+    await wa.primaryVerify({ attemptId: 'att_2', response: { id: 'y' }, deviceRiskRequestId: '' });
+    expect(http.post).toHaveBeenLastCalledWith('/webauthn/authenticate/primary/verify', { attemptId: 'att_2', response: { id: 'y' }, deviceRiskRequestId: '' });
+  });
+
   test('listCredentials() GETs /webauthn/credentials with externalUsername as a query param', async () => {
     const http = fakeHttp();
     (http.get as any).mockResolvedValue({ credentials: [{ id: 'c1', credentialId: 'cred_1', deviceType: null, backedUp: false, label: null, createdAt: 't', lastUsedAt: null }] });

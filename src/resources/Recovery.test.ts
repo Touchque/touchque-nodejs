@@ -39,6 +39,21 @@ describe('Recovery resource', () => {
     expect(http.post).toHaveBeenLastCalledWith('/recovery/r1/veto', { by: 'admin@b.com' });
   });
 
+  test('start() sends the reset page\'s evidence like login.request; the answer has caseCode and riskLevel', async () => {
+    const http = fakeHttp();
+    (http.post as any).mockResolvedValue({ recoveryId: 'r1', bindUri: 'touchque://recover?id=r1&code=c', status: 'AWAITING_DEVICE', caseCode: 'K7P-2QX', riskLevel: 'low', reasons: [] });
+    const r = new Recovery(http);
+    const started = await r.start({
+      externalUsername: 'a@b.com', clientIp: '203.0.113.7', deviceRiskRequestId: '', clientSignals: 'cs1', deviceRisk: 'REPORT',
+      securityChanges: { email: '2026-11-23T10:00:00.000Z' }, context: { ticket: 'T-1' },
+    });
+    expect(http.post).toHaveBeenLastCalledWith('/recovery/start', {
+      externalUsername: 'a@b.com', clientIp: '203.0.113.7', deviceRiskRequestId: '', clientSignals: 'cs1', deviceRisk: 'REPORT',
+      securityChanges: { email: '2026-11-23T10:00:00.000Z' }, context: { ticket: 'T-1' },
+    });
+    expect(started).toMatchObject({ caseCode: 'K7P-2QX', riskLevel: 'low' });
+  });
+
   test('missing arguments are clear errors before any request', async () => {
     const http = fakeHttp();
     const r = new Recovery(http);

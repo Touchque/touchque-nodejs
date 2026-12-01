@@ -10,6 +10,8 @@ describe('silent-sign-in-vectors.json riskCheck', () => {
       expect(res.prompt).toBe(c.expected.prompt);
       expect(res.reasons.map((r) => r.code)).toEqual(c.expected.reasonCodes);
       expect(res.assurance).toBe(c.expected.assurance);
+      // null: no correlationId in the result (absent, or not of the accepted shape).
+      expect(res.correlationId ?? null).toBe(c.expected.correlationId);
     });
   }
 

@@ -374,6 +374,56 @@ describe('touchqueRelay — passkeys', () => {
   });
 });
 
+// Risk-fit: the page's Device risk identification, the silent-check link and passkey capability.
+describe('touchqueRelay — Device risk identification and passkeyCapable', () => {
+  const pushes = () => api.calls.filter((c) => c.path === '/login/request');
+
+  test('POST /login: the JSON field wins over the header, passkeyCapable is true, polls send nothing', async () => {
+    const relay = relayFor(api.client, { rateLimit: false, getLoginUser: () => 'user@example.com' });
+    const first = await post(relay, '/login', { touchque_request_id: 'dre_body' }, { 'X-Touchque-Device': 'dre_header' });
+    expect(first.status).toBe(202);
+    expect(pushes()[0].body).toMatchObject({ deviceRiskRequestId: 'dre_body', passkeyCapable: true });
+    const { token } = await first.json() as { token: string };
+    await post(relay, '/login', { touchque_request_id: 'dre_body' }, { 'X-Touchque-Token': token });
+    expect(pushes()).toHaveLength(1);
+    await post(relay, '/login', {}, { 'X-Touchque-Device': 'dre_header' });
+    await post(relay, '/login', {});
+    expect(pushes()[1].body.deviceRiskRequestId).toBe('dre_header');
+    expect(pushes()[2].body).not.toHaveProperty('deviceRiskRequestId');
+  });
+
+  test("deviceRiskRequired sends '', deviceRisk: false nothing, a value is cut to 64", async () => {
+    await post(relayFor(api.client, { rateLimit: false, deviceRiskRequired: true }), '/login', { externalUsername: 'user@example.com' });
+    await post(relayFor(api.client, { rateLimit: false, deviceRisk: false }), '/login', { externalUsername: 'user@example.com', touchque_request_id: 'dre_body' });
+    await post(relayFor(api.client, { rateLimit: false }), '/login', { externalUsername: 'user@example.com', touchque_request_id: `dre_${'z'.repeat(90)}` });
+    expect(pushes()[0].body.deviceRiskRequestId).toBe('');
+    expect(pushes()[1].body).not.toHaveProperty('deviceRiskRequestId');
+    expect(api.requests[2].deviceRiskRequestId).toBe(`dre_${'z'.repeat(60)}`);
+  });
+
+  test('silent sign-ins: the check carries it and the push names the check as its parent', async () => {
+    const relay = relayFor(api.client, { rateLimit: false, silentSignIn: true });
+    await post(relay, '/login', { externalUsername: 'user@example.com', touchque_request_id: 'dre_body' }, { 'X-Touchque-Browser': 'proof-1' });
+    expect(api.calls.find((c) => c.path === '/risk/check')!.body.deviceRiskRequestId).toBe('dre_body');
+    const [correlationId] = [...api.parked.keys()];
+    expect(pushes()[0].body).toMatchObject({ deviceRiskRequestId: 'dre_body', parentCorrelationId: correlationId });
+    expect(api.requests[0].parentCorrelationId).toBe(correlationId);
+  });
+
+  test('passkey sign-in forwards it with the address and browser; the offline QR forwards nothing', async () => {
+    const credential = api.addPasskey('user@example.com');
+    const relay = relayFor(api.client, { rateLimit: false, getLoginUser: () => 'user@example.com', ip: () => '203.0.113.9' });
+    const { attemptId } = await (await post(relay, '/passkey/authenticate/options')).json() as { attemptId: string };
+    const res = await post(relay, '/passkey/authenticate/verify', { attemptId, response: { id: credential }, touchque_request_id: 'dre_body' }, { 'User-Agent': 'UA/1' });
+    expect(res.status).toBe(200);
+    expect(api.calls.find((c) => c.path === '/webauthn/authenticate/primary/verify')!.body).toMatchObject({
+      deviceRiskRequestId: 'dre_body', clientIp: '203.0.113.9', userAgent: 'UA/1',
+    });
+    await post(relay, '/offline/challenge', { touchque_request_id: 'dre_body' });
+    expect(api.calls.find((c) => c.path === '/offline/challenge')!.body).not.toHaveProperty('deviceRiskRequestId');
+  });
+});
+
 describe('touchqueRelay — 2FA setup context: POST /enroll/start names the browser as POST /login does', () => {
   const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0';
   const headers = { 'X-Forwarded-For': '1.2.3.4, 203.0.113.9', 'X-Real-IP': '198.51.100.4', 'User-Agent': UA };

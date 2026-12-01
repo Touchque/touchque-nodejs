@@ -38,6 +38,7 @@ import { Touchque } from './index';
 import { TouchqueRejectedError, TouchqueTimeoutError, TouchquePasskeyRequiredError, TouchqueAPIError } from './errors';
 import {
   runGuard, guardInputFromHeaders, isStatusPoll, silentInputFromHeaders, guardResponse, SilentSignInOptions, GuardBody,
+  deviceRiskInput, deviceRiskField, DeviceRiskSource, GUARD_HEADERS,
 } from './guard';
 import type { LoginRequestDetails } from './types';
 import { FixedWindowLimiter, RateLimitOptions } from './rateLimiter';
@@ -113,6 +114,20 @@ export interface TouchqueRelayOptions {
 
   /** Silent sign-ins for POST /login (default off); see touchqueRouter's `silentSignIn`. */
   silentSignIn?: boolean | SilentSignInOptions;
+
+  /**
+   * The page's Device risk identification, forwarded by POST /login (the push and the silent
+   * check) and passkey sign-in. Default: the JSON body's `touchque_request_id`, then the
+   * `X-Touchque-Device` header (`@touchque/web` sends it). `false` forwards nothing; a function
+   * is your own source. The offline routes need none: Touchque links the push's.
+   */
+  deviceRisk?: DeviceRiskSource<Request>;
+
+  /**
+   * Your sign-in pages always carry the Device risk tag: a request without the identification is
+   * sent as `''` (`device_identification_missing`, measured only). Default false.
+   */
+  deviceRiskRequired?: boolean;
 
   /**
    * Optional transaction context for the classic-2FA POST /login push, shown
@@ -281,6 +296,9 @@ export function touchqueRelay(tq: Touchque, options: TouchqueRelayOptions): (req
   const userAgentOf = (req: Request) => req.headers.get('user-agent') ?? undefined;
   const header = (req: Request) => (name: string) => req.headers.get(name);
   const requestIdOf = (body: Body) => (typeof body?.requestId === 'string' && body.requestId ? body.requestId : undefined);
+  const deviceRiskOf = (req: Request, body: Body) => deviceRiskInput(
+    req, options.deviceRisk, options.deviceRiskRequired, () => [deviceRiskField(body), req.headers.get(GUARD_HEADERS.device)],
+  );
 
   type Handler = (req: Request, body: Body, param: string) => Promise<Response>;
 
@@ -336,6 +354,9 @@ export function touchqueRelay(tq: Touchque, options: TouchqueRelayOptions): (req
       userAgent: userAgentOf(req),
       ...guardInputFromHeaders(header(req)),
       ...silentInputFromHeaders(options.silentSignIn, header(req)),
+      deviceRisk: await deviceRiskOf(req, body),
+      // @touchque/web runs the passkey step through this relay's /passkey/login routes.
+      passkeyCapable: true,
     };
     // Polling an approval already sent is not a new attempt: its own, larger per-IP budget, never the user's.
     const poll = isStatusPoll(tq, input);
@@ -454,10 +475,13 @@ export function touchqueRelay(tq: Touchque, options: TouchqueRelayOptions): (req
   };
 
   const passkeyVerify: Handler = async (req, body) => {
-    const refused = limited(ipOf(req), 'passkey-verify');
+    const ip = ipOf(req);
+    const refused = limited(ip, 'passkey-verify');
     if (refused) return refused;
     try {
-      const r = await tq.webauthn.primaryVerify({ attemptId: body?.attemptId, response: body?.response });
+      const r = await tq.webauthn.primaryVerify({
+        attemptId: body?.attemptId, response: body?.response, clientIp: ip, userAgent: userAgentOf(req), deviceRiskRequestId: await deviceRiskOf(req, body),
+      });
       if (r.success) {
         const headers = new Headers();
         if (onAuthenticated) await onAuthenticated(req, { externalUsername: r.externalUsername, requestId: r.requestId, via: 'passkey' }, headers);
@@ -503,13 +527,14 @@ export function touchqueRelay(tq: Touchque, options: TouchqueRelayOptions): (req
 
   // ── Passkey: enrollment / management. A user with a linked phone approves
   //    adding a passkey there first (same two-phase contract as /login). ──
-  const passkeyRegisterOptions: Handler = async (req) => {
+  const passkeyRegisterOptions: Handler = async (req, body) => {
     const userId = await requireUserId(req);
     if (typeof userId !== 'string') return userId;
     const ip = ipOf(req);
     const input = {
       user: userId, action: PASSKEY_ENROLL_ACTION, enroll: false, ip, userAgent: userAgentOf(req),
       ...guardInputFromHeaders(header(req)),
+      deviceRisk: await deviceRiskOf(req, body),
     };
     try {
       if (!input.token) {

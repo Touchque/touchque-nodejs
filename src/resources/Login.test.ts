@@ -66,6 +66,36 @@ describe('Login resource', () => {
     });
   });
 
+  test('request() sends deviceRiskRequestId whenever it is a string, \'\' included, cut to 64 characters', async () => {
+    const http = fakeHttp();
+    (http.post as any).mockResolvedValue({ requestId: 'req_1', message: 'ok', expiresAt: 't' });
+    const login = new Login(http);
+
+    await login.request({ externalUsername: 'a@b.com', type: 'LOGIN', deviceRiskRequestId: '' });
+    expect(http.post).toHaveBeenLastCalledWith('/login/request', { externalUsername: 'a@b.com', type: 'LOGIN', deviceRiskRequestId: '' });
+    await login.request({ externalUsername: 'a@b.com', type: 'LOGIN', deviceRiskRequestId: `dre_${'x'.repeat(100)}` });
+    expect((http.post as any).mock.calls.at(-1)[1].deviceRiskRequestId).toBe(`dre_${'x'.repeat(60)}`);
+    await login.request({ externalUsername: 'a@b.com', type: 'LOGIN', deviceRiskRequestId: undefined });
+    await login.request({ externalUsername: 'a@b.com', type: 'LOGIN', deviceRiskRequestId: null as never });
+    await login.request({ externalUsername: 'a@b.com', type: 'LOGIN', deviceRiskRequestId: 42 as never });
+    for (const call of (http.post as any).mock.calls.slice(-3)) expect(call[1]).toEqual({ externalUsername: 'a@b.com', type: 'LOGIN' });
+  });
+
+  test('request() sends parentCorrelationId and passkeyCapable: true only when given; never a platform-only field', async () => {
+    const http = fakeHttp();
+    (http.post as any).mockResolvedValue({ requestId: 'req_1', message: 'ok', expiresAt: 't', riskLevel: 'medium' });
+    const login = new Login(http);
+
+    const res = await login.request({ externalUsername: 'a@b.com', type: 'LOGIN', parentCorrelationId: 'rc-12345678', passkeyCapable: true });
+    expect(http.post).toHaveBeenLastCalledWith('/login/request', { externalUsername: 'a@b.com', type: 'LOGIN', parentCorrelationId: 'rc-12345678', passkeyCapable: true });
+    expect(res.riskLevel).toBe('medium');
+    await login.request({ externalUsername: 'a@b.com', type: 'LOGIN', parentCorrelationId: '', passkeyCapable: false });
+    expect(http.post).toHaveBeenLastCalledWith('/login/request', { externalUsername: 'a@b.com', type: 'LOGIN' });
+    // requestedBy and riskPolicy are Touchque's own platform's: the SDK never sends them.
+    await login.request({ externalUsername: 'a@b.com', type: 'LOGIN', requestedBy: { kind: 'system' }, riskPolicy: { critical: true } } as never);
+    expect(http.post).toHaveBeenLastCalledWith('/login/request', { externalUsername: 'a@b.com', type: 'LOGIN' });
+  });
+
   test('request() passes through telemetryToken when the integration has behavioral biometrics enabled', async () => {
     const http = fakeHttp();
     (http.post as any).mockResolvedValue({ requestId: 'req_1', message: 'ok', expiresAt: 't', telemetryToken: 'tok_abc' });

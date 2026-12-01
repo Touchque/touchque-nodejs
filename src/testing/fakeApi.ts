@@ -9,7 +9,7 @@ import type { Server } from 'http';
 import { Touchque } from '../index';
 import type { DevicePosture } from '../types';
 
-// The API's checks (controllers/offlineDevice.controller.js): a scope id is 1-64 characters of
+// The API's checks: a scope id is 1-64 characters of
 // a-z, 0-9, ".", "_", "-" (lower-cased); user names match exactly; ranges as the API.
 const DEVICE_SCOPE_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const deviceScopeOf = (raw: unknown): string | null => { const id = typeof raw === 'string' ? raw.trim().toLowerCase() : ''; return DEVICE_SCOPE_ID.test(id) ? id : null; };
@@ -33,6 +33,14 @@ export interface FakeRequest {
   browserProof?: string;
   /** When it expires (ISO 8601): 30 s after it was made; escalate() extends it to 180 s, like the API. */
   expiresAt?: string;
+  /** The risk level it was answered with (the status answer repeats it). */
+  riskLevel?: string;
+  /** The `deviceRiskRequestId` it was sent with ('' included), as the API received it. */
+  deviceRiskRequestId?: string;
+  /** Its `parentCorrelationId` when the API took it: one this fake parked for the same user (risk.check, a passkey step-up) in the last 10 minutes. */
+  parentCorrelationId?: string | null;
+  /** It was sent with `passkeyCapable: true`. */
+  passkeyCapable?: boolean;
 }
 
 /** A browser made known by an approved request that carried `browserProof`. */
@@ -58,10 +66,33 @@ export interface FakeApi {
    * Behaviour switches. `silent`: POST /risk/check answers prompt:false for an
    * everyday action (a critical one still asks, as does an unlinked user).
    * `secretTtlMs`: how long a first-time linking QR lives (default 5 minutes, like the API).
+   * The risk check's answers, like the API's under the workspace's settings:
+   * `riskLevel` (default 'low', 'medium' with `numberMatch`); `riskUnavailable`: no verdict and
+   * the workspace refuses then (503 risk_unavailable on the push, the offline QR and code and
+   * passkey sign-in; the silent check asks); `phoneNotAttested` (403 on the offline QR, code and
+   * packs); `passkeyRequired: 'action' | 'risk'` (403 on the offline QR and code, the code with
+   * reason 'passkey_required' and `blockedBy` as the API answers; 'risk' only when
+   * the call says `passkeyCapable: true`, otherwise the QR keeps its number with reason
+   * passkey_unavailable and the code goes through); `actionDeny`: one of the workspace's Actions
+   * refuses (403 blocked, reason 'action'; the offline code: reason 'blocked', blockedBy 'action'); `passkeyStepUp`: passkey sign-in needs a step-up;
+   * `riskPasskey`: the risk check asks for a passkey under assurance enforce, so a push sent with
+   * `passkeyCapable: true` for a user with a passkey (`addPasskey()`) waits for it (requiresPasskey,
+   * reason engine_passkey) and any other keeps number matching (reason passkey_unavailable).
    */
-  opts: { numberMatch?: boolean; passkeyOnly?: boolean; telemetry?: boolean; canary?: boolean; silent?: boolean; frozen?: boolean; rateLimited?: boolean; blocked?: string; offlineCode?: string; totpCode?: string; secretTtlMs?: number; devicePacksDisabled?: boolean };
+  opts: {
+    numberMatch?: boolean; passkeyOnly?: boolean; telemetry?: boolean; canary?: boolean; silent?: boolean; frozen?: boolean; rateLimited?: boolean; blocked?: string;
+    offlineCode?: string; totpCode?: string; secretTtlMs?: number; devicePacksDisabled?: boolean;
+    riskLevel?: string; riskUnavailable?: boolean; phoneNotAttested?: boolean; passkeyRequired?: 'action' | 'risk'; actionDeny?: boolean; passkeyStepUp?: boolean;
+    riskPasskey?: boolean;
+  };
   /** Offline sign-in packs per "<lower-case user>\n<scope id>": the next index, revoked, the uses reported. */
   devicePacks: Map<string, FakeDevicePack>;
+  /** Passkeys by credential id (`response.id` of a passkey sign-in) → their user; `addPasskey()` adds one. */
+  passkeys: Map<string, string>;
+  /** Correlation ids answered by POST /risk/check and passkey step-ups → { user, at }: a push may name one as its parent within 10 minutes. */
+  parked: Map<string, { user: string; at: number }>;
+  /** A passkey for `user` (credential id `cred-<user>` unless given), for POST /webauthn/authenticate/primary/verify. */
+  addPasskey(user: string, credentialId?: string): string;
   approve(id?: string, via?: string, extra?: { provisional?: boolean }): void;
   reject(id?: string): void;
   /** Vishing Shield: the phone tap moved the request to a passkey (still PENDING), open 180 s more for the ceremony. */
@@ -111,8 +142,23 @@ const REASON_TEXT: Record<string, string> = {
   passkey_required: 'The workspace requires a passkey for this action',
   number_match_requested: 'The risk check asked for number matching',
   phone_not_linked: 'No phone is linked to this account',
+  checks_incomplete: 'The risk check could not finish',
+  engine_passkey: 'The risk check asked for a passkey',
+  passkey_unavailable: 'The risk check asked for a passkey, which cannot be used here',
 };
 const reasons = (...codes: string[]) => codes.map((code) => ({ code, text: REASON_TEXT[code] }));
+// What the API answers for the new contract fields (riskLevel, correlation ids, the refusals).
+const PARENT_ID = /^[A-Za-z0-9._:-]{8,128}$/;
+const PARK_MS = 10 * 60 * 1000;
+const RISK_UNAVAILABLE = { code: 'risk_unavailable', error: 'risk_unavailable', message: 'The risk check is unavailable; try again shortly.', retryAfter: 30, caseCode: 'REF-USE' };
+const ACTION_DENY = { code: 'blocked', reason: 'action', error: 'blocked', caseCode: 'REF-USE' };
+const PHONE_NOT_ATTESTED = { code: 'phone_not_attested', error: 'phone_not_attested', message: 'This workspace accepts only an attested phone here.' };
+const passkeyRequiredBody = (reason: string) => ({ code: 'passkey_required', reason, error: 'passkey_required', message: 'Approve this with a passkey; offline codes are not accepted for it.', caseCode: 'REF-USE' });
+
+// POST /offline/totp/verify answers its refusals as the API does: reason stays the code and
+// blockedBy names what refused it ('action' | 'risk').
+const TOTP_ACTION_DENY = { approved: false, reason: 'blocked', blockedBy: 'action', action: 'fake-deny', caseCode: 'REF-USE' };
+const totpPasskeyRequiredBody = (blockedBy: string) => ({ approved: false, code: 'passkey_required', reason: 'passkey_required', blockedBy, message: 'Approve this with a passkey; offline codes are not accepted for it.', caseCode: 'REF-USE' });
 
 export async function startFakeApi(): Promise<FakeApi> {
   const app = express();
@@ -128,6 +174,28 @@ export async function startFakeApi(): Promise<FakeApi> {
     devicePacks: new Map<string, FakeDevicePack>(),
     browsers: [] as FakeBrowser[],
     lastCheck: null as any,
+    passkeys: new Map<string, string>(),
+    parked: new Map<string, { user: string; at: number }>(),
+    primaryAttempts: new Map<string, string | null>(),
+  };
+  const riskLevelOf = () => api.opts.riskLevel || (api.opts.numberMatch ? 'medium' : 'low');
+  // Under assurance enforce a passkey is asked only where the caller can run it (passkeyCapable) and the user has one.
+  const passkeyAsked = (b: any, user: string) => b.passkeyCapable === true && [...api.passkeys.values()].includes(user);
+  // Offline QR and code: passkeyRequired 'risk' refuses only a passkey-capable call; any other value always.
+  const offlinePasskeyRefusal = (b: any) => Boolean(api.opts.passkeyRequired) && (api.opts.passkeyRequired !== 'risk' || b.passkeyCapable === true);
+  // Its own counter, so request and challenge ids number as they did before.
+  let riskSeq = 0;
+  // Like the API: a correlation id it answered is parked for the user for 10 minutes.
+  const park = (user: string) => {
+    const id = `00000000-0000-4000-c000-${String(++riskSeq).padStart(12, '0')}`;
+    api.parked.set(id, { user, at: Date.now() });
+    return id;
+  };
+  // A partner's parentCorrelationId counts only when it is one parked for the same user; otherwise it is ignored.
+  const parentOf = (raw: unknown, user: string) => {
+    if (typeof raw !== 'string' || !PARENT_ID.test(raw)) return null;
+    const p = api.parked.get(raw);
+    return p && p.user === user && Date.now() - p.at <= PARK_MS ? raw : null;
   };
   // Like the API: only a real second factor makes a browser known (a confirmed push that is not provisional, a passkey).
   const rememberBrowser = (r: FakeRequest) => {
@@ -148,12 +216,16 @@ export async function startFakeApi(): Promise<FakeApi> {
 
   app.post('/login/request', (req, res) => {
     const { externalUsername: user, type, referenceId = null, details } = req.body;
+    // Like the API: requestedBy is for Touchque's own platform only (this fake is a partner's workspace); riskPolicy is ignored.
+    if (req.body.requestedBy !== undefined) return res.status(400).json({ code: 'requested_by_not_allowed', error: 'requestedBy is accepted only from the platform organization' });
     if (!api.linked.has(user)) return res.status(404).json({ code: 'device_not_linked', error: 'No linked device found for this user' });
     // "Why?": every decision names a case code (refusals: REF-USE, pushes: K7P-2QX).
     if (api.opts.frozen) return res.status(423).json({ code: 'frozen', error: 'frozen', retryAfter: 900, caseCode: 'REF-USE' });
     if (api.opts.rateLimited) return res.status(429).json({ code: 'rate_limited', error: 'too_many_login_requests', retryAfter: 60, caseCode: 'REF-USE' });
     const action = api.actions.get(type);
     if (!action) return res.status(400).json({ code: 'unknown_action', error: `Invalid action type: ${type}` });
+    if (api.opts.riskUnavailable) return res.status(503).set('Retry-After', '30').json(RISK_UNAVAILABLE);
+    if (api.opts.actionDeny) return res.status(403).json(ACTION_DENY);
     if (api.opts.blocked) return res.status(403).json({ code: 'blocked', reason: api.opts.blocked, error: 'blocked', caseCode: 'REF-USE' });
     if (action.critical && api.requests.some((x) => x.user === user && x.status === 'CONFIRMED' && x.provisional && !x.reconfirmedAt && !x.revokedAt)) {
       return res.status(403).json({ code: 'blocked', reason: 'provisional', error: 'blocked', caseCode: 'REF-USE' });
@@ -161,16 +233,24 @@ export async function startFakeApi(): Promise<FakeApi> {
     const r: FakeRequest = {
       id: `00000000-0000-4000-8000-${String(++seq).padStart(12, '0')}`, user, type, referenceId, details: toPairs(details),
       status: 'PENDING', consumed: false,
-      challengeCode: api.opts.passkeyOnly ? undefined : (api.opts.numberMatch || action.critical ? '47' : undefined),
-      requiresPasskey: api.opts.passkeyOnly || undefined,
+      challengeCode: api.opts.passkeyOnly || (api.opts.riskPasskey && passkeyAsked(req.body, user)) ? undefined
+        : (api.opts.numberMatch || api.opts.riskPasskey || action.critical ? '47' : undefined),
+      requiresPasskey: api.opts.passkeyOnly || (api.opts.riskPasskey && passkeyAsked(req.body, user)) || undefined,
       browserProof: req.body.browserProof || undefined,
       expiresAt: new Date(Date.now() + 30000).toISOString(),
+      riskLevel: riskLevelOf(),
+      ...(typeof req.body.deviceRiskRequestId === 'string' && { deviceRiskRequestId: req.body.deviceRiskRequestId }),
+      parentCorrelationId: parentOf(req.body.parentCorrelationId, user),
+      passkeyCapable: req.body.passkeyCapable === true,
     };
     api.requests.push(r);
-    const why = [...(r.requiresPasskey ? ['passkey_required'] : []), ...(action.critical ? ['critical_action'] : []), ...(api.opts.numberMatch ? ['number_match_requested'] : [])];
+    const why = [
+      ...(r.requiresPasskey ? [api.opts.passkeyOnly ? 'passkey_required' : 'engine_passkey'] : []), ...(action.critical ? ['critical_action'] : []),
+      ...(api.opts.numberMatch ? ['number_match_requested'] : []), ...(api.opts.riskPasskey && !r.requiresPasskey ? ['passkey_unavailable'] : []),
+    ];
     res.json({
       message: 'Request sent', requestId: r.id, challengeCode: r.challengeCode, expiresAt: r.expiresAt, requiresPasskey: r.requiresPasskey,
-      caseCode: 'K7P-2QX', ...(why.length && { reasons: reasons(...why) }),
+      caseCode: 'K7P-2QX', ...(why.length && { reasons: reasons(...why) }), riskLevel: r.riskLevel,
       ...(api.opts.telemetry && { telemetryToken: 'tt_test' }),
       ...(api.opts.canary && { canary: { url: `http://127.0.0.1:1/c/canary-${r.id}.gif` } }),
     });
@@ -188,6 +268,7 @@ export async function startFakeApi(): Promise<FakeApi> {
       assurance: r.status === 'CONFIRMED' ? { phishingResistant: r.confirmedVia === 'WEBAUTHN', method: r.confirmedVia === 'WEBAUTHN' ? 'passkey' : 'push' } : null,
       // The request's live expiry, as the API answers it (a Vishing Shield escalation extends it).
       ...(r.expiresAt && { expiresAt: r.expiresAt }),
+      ...(r.riskLevel && { riskLevel: r.riskLevel }),
       ...shieldFields(r),
     });
   });
@@ -212,13 +293,17 @@ export async function startFakeApi(): Promise<FakeApi> {
     api.lastCheck = b;
     if (typeof b.externalUsername !== 'string' || !b.externalUsername) return res.status(400).json({ code: 'invalid_request', error: 'externalUsername is required' });
     if (api.opts.rateLimited) return res.status(429).json({ code: 'rate_limited', error: 'too_many_login_requests', retryAfter: 60 });
-    const ask = (assurance: string, ...codes: string[]) => res.json({ prompt: true, reasons: reasons(...codes), assurance, silentMode: 'enforce', caseCode: 'CHK-2QX' });
+    // Every answer names the check (correlationId), parked for the user: the push that follows may name it as its parent.
+    const correlationId = park(b.externalUsername);
+    const ask = (assurance: string, ...codes: string[]) => res.json({ prompt: true, reasons: reasons(...codes), assurance, silentMode: 'enforce', caseCode: 'CHK-2QX', correlationId });
     if (!api.linked.has(b.externalUsername)) return ask('normal', 'phone_not_linked');
+    // No verdict: the silent check asks, whatever the workspace's riskCheckUnavailable.
+    if (api.opts.riskUnavailable) return ask('normal', 'checks_incomplete');
     if (api.actions.get(b.type || 'LOGIN')?.critical) return ask('normal', 'critical_action');
     if (api.opts.silent) {
       return res.json({
         prompt: false, reasons: reasons('known_browser', 'recent_approval', 'same_phone', 'familiar_network', 'no_risk_signal'), assurance: 'high', silentMode: 'enforce',
-        caseCode: 'CHK-2QX',
+        caseCode: 'CHK-2QX', correlationId,
       });
     }
     return ask('normal', b.browserProof ? 'new_browser' : 'no_browser_key');
@@ -280,6 +365,8 @@ export async function startFakeApi(): Promise<FakeApi> {
   // (none is issued, a code is refused), and a push with number matching makes the QR show the same number.
   // qrFormat 'compact' answers a compact QR ('TQ3:...'), the default 'standard' a 'TQ2.' one, and the
   // answer says which; includeQrTerminal: true adds qrTerminal (a small Unicode half-block drawing).
+  // The QR is a sign-in like a push (the risk-fit contract): the workspace's refusals come first,
+  // then the answer names its case code, the reasons for a number and the risk level.
   app.post('/offline/challenge', (req, res) => {
     const { qrFormat = 'standard', includeQrTerminal } = req.body;
     if (qrFormat !== 'standard' && qrFormat !== 'compact') return res.status(400).json({ error: 'qrFormat must be "standard" or "compact"' });
@@ -287,13 +374,22 @@ export async function startFakeApi(): Promise<FakeApi> {
     if (req.body.requestId && !linked) return res.status(404).json({ error: 'request_not_found' });
     if (linked?.status === 'REJECTED') return res.status(409).json({ error: 'request_rejected' });
     if (linked?.requiresPasskey) return res.status(403).json({ error: 'passkey_required', reason: 'passkey_required' });
+    if (api.opts.phoneNotAttested) return res.status(403).json(PHONE_NOT_ATTESTED);
+    if (api.opts.riskUnavailable) return res.status(503).set('Retry-After', '30').json(RISK_UNAVAILABLE);
+    if (api.opts.actionDeny) return res.status(403).json(ACTION_DENY);
+    if (offlinePasskeyRefusal(req.body)) return res.status(403).json(passkeyRequiredBody(api.opts.passkeyRequired as string));
     const id = `ch-${++seq}`;
     api.challenges.set(id, { user: req.body.externalUsername, type: req.body.type, used: false, requestId: linked?.id });
-    const challengeCode = linked?.challengeCode || (req.body.requireNumberMatch === true ? '47' : undefined);
+    const critical = Boolean(api.actions.get(req.body.type)?.critical);
+    // A passkey the call cannot run (no passkeyCapable): the QR keeps a number instead.
+    const passkeyUnavailable = api.opts.passkeyRequired === 'risk';
+    const challengeCode = linked?.challengeCode || (req.body.requireNumberMatch === true || passkeyUnavailable ? '47' : undefined);
+    const why = [...(critical ? ['critical_action'] : []), ...(api.opts.numberMatch ? ['number_match_requested'] : []), ...(passkeyUnavailable ? ['passkey_unavailable'] : [])];
     res.json({
       challengeId: id, qr: qrFormat === 'compact' ? 'TQ3:X' : 'TQ2.x', qrFormat, qrDataUrl: 'data:image/png;base64,OFFLINE',
       ...(includeQrTerminal === true && { qrTerminal: '█▀▀▀█\n█ ▄ █\n▀▀▀▀▀' }),
       expiresAt: 'soon', expiresInSeconds: 120, totpAvailable: true, ...(challengeCode && { challengeCode }),
+      caseCode: 'QRC-2QX', ...(challengeCode && why.length && { reasons: reasons(...why) }), riskLevel: riskLevelOf(),
     });
   });
   app.post('/offline/verify', (req, res) => {
@@ -312,6 +408,7 @@ export async function startFakeApi(): Promise<FakeApi> {
   app.post('/offline/device-packs', (req, res) => {
     const b = req.body || {};
     if (api.opts.devicePacksDisabled) return res.status(403).json({ error: 'offline_device_packs_disabled' });
+    if (api.opts.phoneNotAttested) return res.status(403).json(PHONE_NOT_ATTESTED);
     const user = deviceUserOf(b.externalUsername);
     const scopeId = deviceScopeOf(b.scope && b.scope.id);
     const name = deviceText(b.scope && b.scope.name, 80);
@@ -377,8 +474,50 @@ export async function startFakeApi(): Promise<FakeApi> {
   });
   app.post('/offline/totp/verify', (req, res) => {
     if (req.body.requestId && api.requests.find((x) => x.id === req.body.requestId)?.status === 'REJECTED') return res.status(410).json({ approved: false, reason: 'request_rejected' });
+    if (api.opts.phoneNotAttested) return res.status(403).json({ approved: false, ...PHONE_NOT_ATTESTED });
     if (req.body.code !== (api.opts.totpCode || '123456')) return res.status(401).json({ approved: false, reason: 'invalid_code' });
-    res.json({ approved: true, externalUsername: req.body.externalUsername });
+    // A right code is still a sign-in: the workspace's refusals and the risk check decide first.
+    if (api.opts.riskUnavailable) return res.status(503).set('Retry-After', '30').json(RISK_UNAVAILABLE);
+    if (api.opts.actionDeny) return res.status(403).json(TOTP_ACTION_DENY);
+    if (offlinePasskeyRefusal(req.body)) return res.status(403).json(totpPasskeyRequiredBody(api.opts.passkeyRequired as string));
+    res.json({ approved: true, externalUsername: req.body.externalUsername, caseCode: 'TTP-2QX', riskLevel: riskLevelOf() });
+  });
+
+  // Passwordless (passkey) sign-in, like the API without the ceremony: an attempt is used once, the
+  // passkey (`response.id`) must be one of addPasskey()'s, for the attempt's user when it names one.
+  // The risk check passes it (a CONFIRMED request) or asks for a step-up (`passkeyStepUp`), whose
+  // correlationId is parked for the user like a risk.check's.
+  app.post('/webauthn/authenticate/primary/options', (req, res) => {
+    const user = typeof req.body.externalUsername === 'string' && req.body.externalUsername ? req.body.externalUsername : null;
+    const attemptId = `00000000-0000-4000-d000-${String(++riskSeq).padStart(12, '0')}`;
+    api.primaryAttempts.set(attemptId, user);
+    res.json({ attemptId, options: { challenge: `primary-${attemptId}`, rpId: 'example.com', allowCredentials: [], userVerification: 'preferred' } });
+  });
+  app.post('/webauthn/authenticate/primary/verify', (req, res) => {
+    const { attemptId, response } = req.body;
+    if (!attemptId || !response) return res.status(400).json({ error: 'attemptId and response are required' });
+    if (!api.primaryAttempts.has(attemptId)) return res.status(400).json({ error: 'Login session not found or expired. Please restart.' });
+    const wanted = api.primaryAttempts.get(attemptId);
+    api.primaryAttempts.delete(attemptId);
+    const user = api.passkeys.get(String(response.id));
+    if (!user || (wanted && user !== wanted)) return res.status(404).json({ error: 'This credential is not registered for this user' });
+    if (api.opts.riskUnavailable) return res.status(503).set('Retry-After', '30').json(RISK_UNAVAILABLE);
+    if (api.opts.actionDeny) return res.status(403).json(ACTION_DENY);
+    if (api.opts.passkeyStepUp) {
+      return res.json({
+        success: false, requiresStepUp: true, externalUsername: user, riskScore: 0.5, riskLevel: api.opts.riskLevel || 'medium',
+        correlationId: park(user), caseCode: 'PKY-2QX', reasons: reasons('number_match_requested'),
+      });
+    }
+    const r: FakeRequest = {
+      id: `00000000-0000-4000-8000-${String(++seq).padStart(12, '0')}`, user, type: 'LOGIN', referenceId: null, details: null,
+      status: 'CONFIRMED', consumed: false, confirmedVia: 'WEBAUTHN_PRIMARY', riskLevel: riskLevelOf(),
+    };
+    api.requests.push(r);
+    res.json({
+      success: true, requestId: r.id, externalUsername: user, riskScore: 0, riskLevel: r.riskLevel, caseCode: 'PKY-2QX',
+      userVerified: true, credentialDeviceType: 'multiDevice', credentialBackedUp: true,
+    });
   });
 
   const server: Server = await new Promise((resolve) => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
@@ -394,6 +533,7 @@ export async function startFakeApi(): Promise<FakeApi> {
       rememberBrowser(r);
     },
     reject(id?: string) { pick(id).status = 'REJECTED'; },
+    addPasskey(user: string, credentialId = `cred-${user}`) { api.passkeys.set(credentialId, user); return credentialId; },
     // Like the API: an approval escalated to a passkey stays open 180 s for the ceremony.
     escalate(id?: string) { const r = pick(id); r.requiresPasskey = true; r.challengeCode = undefined; r.expiresAt = new Date(Date.now() + 180000).toISOString(); },
     revoke(id?: string, reason: 'UNDO' | 'COACHED' = 'COACHED') { const r = pick(id); r.revokedAt = new Date().toISOString(); r.revokeReason = reason; },

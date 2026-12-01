@@ -46,6 +46,7 @@ import { Touchque } from './index';
 import { TouchqueRejectedError, TouchqueTimeoutError, TouchquePasskeyRequiredError, TouchqueAPIError } from './errors';
 import {
   runGuard, guardInputFromHeaders, isStatusPoll, silentInputFromHeaders, guardResponse, SilentSignInOptions, GuardBody,
+  deviceRiskInput, deviceRiskField, DeviceRiskSource, GUARD_HEADERS,
 } from './guard';
 import type { LoginRequestDetails } from './types';
 
@@ -107,6 +108,21 @@ export interface TouchqueRouterOptions {
    * browser may be.
    */
   silentSignIn?: boolean | SilentSignInOptions;
+
+  /**
+   * The page's Device risk identification, forwarded by POST /login (the push and the silent
+   * check) and POST /passkey/authenticate/verify. Default: `req.body.touchque_request_id` (the
+   * tag fills it in forms), then the `X-Touchque-Device` header (`@touchque/web` sends it).
+   * `false` forwards nothing; a function is your own source. The offline routes need none:
+   * Touchque links the push's.
+   */
+  deviceRisk?: DeviceRiskSource<Request>;
+
+  /**
+   * Your sign-in pages always carry the Device risk tag: a request without the identification is
+   * sent as `''` (`device_identification_missing`, measured only). Default false.
+   */
+  deviceRiskRequired?: boolean;
 
   /** @deprecated no effect — POST /login no longer holds the request open; the page polls with the token. */
   loginTimeout?: number;
@@ -239,6 +255,10 @@ export function touchqueRouter(tq: Touchque, options: TouchqueRouterOptions): Ro
     return wait ? tooMany(res, wait) : true;
   };
 
+  const deviceRiskOf = (req: Request) => deviceRiskInput(
+    req, options.deviceRisk, options.deviceRiskRequired, () => [deviceRiskField(req.body), req.get(GUARD_HEADERS.device)],
+  );
+
   /** Who a pre-auth route acts for: the first-factor user when configured, otherwise the typed username. */
   const loginUser = async (req: Request, res: Response, bodyField: string): Promise<string | undefined> => {
     if (getLoginUser) {
@@ -324,6 +344,9 @@ export function touchqueRouter(tq: Touchque, options: TouchqueRouterOptions): Ro
       userAgent: req.get('user-agent'),
       ...guardInputFromHeaders((name) => req.get(name)),
       ...silentInputFromHeaders(options.silentSignIn, (name) => req.get(name)),
+      deviceRisk: await deviceRiskOf(req),
+      // @touchque/web runs the passkey step through this router's /passkey/login routes.
+      passkeyCapable: true,
     };
     // Polling an approval already sent is not a new attempt: it has its own,
     // larger per-IP budget and never uses the user's push budget.
@@ -455,7 +478,10 @@ export function touchqueRouter(tq: Touchque, options: TouchqueRouterOptions): Ro
   router.post('/passkey/authenticate/verify', async (req, res) => {
     if (!allow(req, res, 'passkey-verify')) return;
     try {
-      const r = await tq.webauthn.primaryVerify({ attemptId: req.body?.attemptId, response: req.body?.response });
+      const r = await tq.webauthn.primaryVerify({
+        attemptId: req.body?.attemptId, response: req.body?.response, clientIp: req.ip, userAgent: req.get('user-agent'),
+        deviceRiskRequestId: await deviceRiskOf(req),
+      });
       if (r.success) {
         if (onAuthenticated) {
           await onAuthenticated(req, res, { externalUsername: r.externalUsername, requestId: r.requestId, via: 'passkey' });
@@ -517,6 +543,7 @@ export function touchqueRouter(tq: Touchque, options: TouchqueRouterOptions): Ro
     const input = {
       user: userId, action: PASSKEY_ENROLL_ACTION, enroll: false, ip: req.ip, userAgent: req.get('user-agent'),
       ...guardInputFromHeaders((name) => req.get(name)),
+      deviceRisk: await deviceRiskOf(req),
     };
     try {
       if (!input.token) {

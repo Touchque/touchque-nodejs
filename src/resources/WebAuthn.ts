@@ -5,6 +5,8 @@
 // backend collects that JSON and relays it through these methods.
 
 import { HttpClient } from '../core/HttpClient';
+import type { RiskEvidenceOptions, RiskLevel, RiskReason } from '../types';
+import { riskEvidenceBody } from './riskEvidence';
 
 export interface WebAuthnRegisterOptionsRequest {
   externalUsername: string;
@@ -87,10 +89,14 @@ export interface WebAuthnPrimaryOptionsResponse {
   options: Record<string, unknown>;
 }
 
-export interface WebAuthnPrimaryVerifyRequest {
+export interface WebAuthnPrimaryVerifyRequest extends RiskEvidenceOptions {
   attemptId: string;
   /** The AuthenticationResponseJSON returned by navigator.credentials.get(). */
   response: Record<string, unknown>;
+  /** The end user's IP address: the risk engine and your country and access rules read it. */
+  clientIp?: string;
+  /** The end user's browser (User-Agent), for the risk engine. */
+  userAgent?: string;
 }
 
 export interface WebAuthnPrimaryVerifyResponse {
@@ -98,9 +104,21 @@ export interface WebAuthnPrimaryVerifyResponse {
   /** Present when success:false — risk/policy demands a step-up (push/number-match). */
   requiresStepUp?: boolean;
   externalUsername: string;
+  /** A capped sum of the risk flags' weights, not a probability: read `riskLevel` instead. */
   riskScore: number;
+  /** How risky the risk engine found the sign-in (see {@link RiskLevel}); absent from older servers. */
+  riskLevel?: RiskLevel;
   /** Present when success:true — the CONFIRMED LoginRequest id. */
   requestId?: string;
+  /**
+   * With `requiresStepUp`: this sign-in's id. Pass it as `parentCorrelationId` on the
+   * `login.request` that steps it up, within 10 minutes. Absent from older servers.
+   */
+  correlationId?: string;
+  /** "Why?" case code of this decision (`K7P-2QX`). */
+  caseCode?: string;
+  /** Why it needs a step-up (a fixed list, never a score); absent when it does not. */
+  reasons?: RiskReason[];
 }
 
 export interface WebAuthnCredentialSummary {
@@ -228,12 +246,26 @@ export class WebAuthn {
    * On `success:true` the returned `requestId` is a CONFIRMED LoginRequest —
    * the login is done. On `success:false` with `requiresStepUp:true`, risk
    * or policy demands a second factor: start the normal `tq.login.request()`
-   * / number-match flow instead of trusting this assertion alone.
+   * / number-match flow instead of trusting this assertion alone, with the
+   * answer's `correlationId` as its `parentCorrelationId`.
+   *
+   * Pass the end user's `clientIp` and `userAgent`, and what the page sent
+   * (`deviceRiskRequestId`, `clientSignals`), as you would to `login.request`.
+   * 503 `risk_unavailable` throws `TouchqueRiskUnavailableError`.
+   *
+   * @example
+   * const r = await tq.webauthn.primaryVerify({ attemptId, response, clientIp: req.ip, userAgent: req.get('user-agent') });
+   * if (r.requiresStepUp) {
+   *   await tq.login.request({ externalUsername: r.externalUsername, type: 'LOGIN', parentCorrelationId: r.correlationId });
+   * }
    */
   async primaryVerify(options: WebAuthnPrimaryVerifyRequest): Promise<WebAuthnPrimaryVerifyResponse> {
     return this.http.post<WebAuthnPrimaryVerifyResponse>('/webauthn/authenticate/primary/verify', {
       attemptId: options.attemptId,
       response: options.response,
+      ...(options.clientIp && { clientIp: options.clientIp }),
+      ...(options.userAgent && { userAgent: options.userAgent }),
+      ...riskEvidenceBody(options),
     });
   }
 

@@ -225,6 +225,7 @@ export { createTouchqueLogin } from './nextLogin';
 export type { NextSession, TouchqueNextOptions, CookieSource } from './nextLogin';
 export {
   runGuard, guardResponse, GUARD_HEADERS, GuardInput, GuardResult, GuardBody, GuardRefusal, GuardResponse, GuardResponseOptions, SilentSignInOptions,
+  DEVICE_RISK_FIELD, DeviceRiskSource,
 } from './guard';
 export { signGuardToken, verifyGuardToken, normalizeDetails } from './steps';
 export { touchqueRouter, TouchqueRouterOptions } from './router';

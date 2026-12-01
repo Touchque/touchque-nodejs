@@ -30,12 +30,19 @@ import {
   OfflineVerifyOptions,
   OfflineVerifyResult,
 } from '../types';
+import { riskEvidenceBody } from './riskEvidence';
 
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const DEVICE_CODE_LENGTH = 10;
 
 /** HTTP statuses that mean "not approved" rather than "something broke". */
 const NOT_APPROVED_STATUSES = [401, 403, 404, 409, 410, 423, 429];
+/**
+ * Refusals in the API's error shape (`{ code, reason?, blockedBy? }`): the code is the result's
+ * `reason`, and the API's `blockedBy` (`'action'`, `'risk'`, `'geo_policy'`…) its `detail`; without
+ * `blockedBy`, an API `reason` other than the code (`'action'`, `'risk'`) is the `detail`.
+ */
+const REFUSAL_CODES = new Set(['passkey_required', 'phone_not_attested', 'blocked']);
 
 /**
  * A typed offline sign-in code in its canonical form: upper case, without spaces or dashes. Null
@@ -97,6 +104,14 @@ export class Offline {
    * `TQ3:` QR, same code) and `includeQrTerminal: true` to get `qrTerminal`,
    * the QR drawn with Unicode half blocks, ready to print.
    *
+   * The QR is a sign-in like a push: pass what the page sent
+   * (`deviceRiskRequestId`, `clientSignals`) and your `securityChanges` and
+   * `context` as you would to `login.request`; the answer has `caseCode`,
+   * `reasons` and `riskLevel`. Refusals throw `TouchqueAPIError`: 403
+   * `passkey_required` (`reason` `'action'` or `'risk'`), `phone_not_attested`
+   * or `blocked` (`reason` `'action'`), and 503 `risk_unavailable`
+   * (`TouchqueRiskUnavailableError`).
+   *
    * @example
    * const ch = await tq.offline.challenge({
    *   externalUsername: 'user@company.com',
@@ -121,6 +136,8 @@ export class Offline {
       ...(options.requireNumberMatch === true && { requireNumberMatch: true }),
       ...(options.qrFormat && { qrFormat: options.qrFormat }),
       ...(options.includeQrTerminal === true && { includeQrTerminal: true }),
+      ...(options.passkeyCapable === true && { passkeyCapable: true }),
+      ...riskEvidenceBody(options),
     });
   }
 
@@ -139,7 +156,11 @@ export class Offline {
   /**
    * Check a time-based code typed from the app (no QR). Requires the workspace
    * policy `offlineTotpEnabled`. Pass `type` when the code is for a specific
-   * action so critical actions are refused.
+   * action so critical actions are refused. Like `challenge()`, it takes the
+   * page's evidence and answers `caseCode`, `reasons` and `riskLevel`; a
+   * refusal is `{ approved: false, reason, detail? }` (`passkey_required` with
+   * `detail` `'action'` or `'risk'`, `phone_not_attested`, `blocked`), and 503
+   * `risk_unavailable` throws `TouchqueRiskUnavailableError`.
    */
   async verifyTotp(options: OfflineTotpVerifyOptions): Promise<OfflineVerifyResult> {
     return this.notApprovedAsResult(() =>
@@ -148,7 +169,10 @@ export class Offline {
         code: options.code,
         ...(options.type && { type: options.type }),
         ...(options.clientIp && { clientIp: options.clientIp }),
+        ...(options.userAgent && { userAgent: options.userAgent }),
         ...(options.requestId && { requestId: options.requestId }),
+        ...(options.passkeyCapable === true && { passkeyCapable: true }),
+        ...riskEvidenceBody(options),
       })
     );
   }
@@ -277,8 +301,19 @@ export class Offline {
       return await call();
     } catch (error) {
       if (error instanceof TouchqueAPIError && NOT_APPROVED_STATUSES.includes(error.status)) {
-        const data = error.data as unknown as { reason?: string; error?: string; attemptsLeft?: number };
-        return { approved: false, reason: data.reason ?? data.error ?? 'not_approved', attemptsLeft: data.attemptsLeft };
+        const data = error.data as unknown as { code?: string; reason?: string; blockedBy?: string; error?: string; attemptsLeft?: number };
+        const code = typeof data.code === 'string' && REFUSAL_CODES.has(data.code) ? data.code : undefined;
+        // POST /offline/totp/verify names what refused the code in blockedBy (reason stays the code).
+        const detail = typeof data.blockedBy === 'string' && data.blockedBy
+          ? data.blockedBy
+          : code && typeof data.reason === 'string' && data.reason && data.reason !== code ? data.reason : undefined;
+        return {
+          approved: false,
+          reason: code ?? data.reason ?? data.error ?? data.code ?? 'not_approved',
+          attemptsLeft: data.attemptsLeft,
+          ...(detail && { detail }),
+          ...(error.caseCode && { caseCode: error.caseCode }),
+        };
       }
       throw error;
     }
