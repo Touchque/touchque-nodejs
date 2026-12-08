@@ -6,6 +6,7 @@ import axios, { AxiosInstance, AxiosError, type AxiosAdapter } from 'axios';
 import * as crypto from 'crypto';
 import { TouchqueConfig } from '../types';
 import { TouchqueAPIError, TouchqueConfigError, TouchqueNetworkError, apiError } from '../errors';
+import { REQUEST_ID_HEADER, answeredRequestId, outgoingRequestId } from './requestId';
 
 const TEN_MB = 10 * 1024 * 1024;
 
@@ -84,6 +85,7 @@ export class HttpClient {
   private readonly client: AxiosInstance;
   private readonly apiKey: string;
   private readonly apiSecret: string;
+  private readonly requestIdSource: TouchqueConfig['requestId'];
   /** Internal: where the SDK reports its own problems (silent by default). */
   readonly log: SdkLog;
 
@@ -103,6 +105,7 @@ export class HttpClient {
     this.apiKey = config.apiKey;
     this.apiSecret = config.apiSecret;
     this.log = sdkLog(config);
+    this.requestIdSource = config.requestId;
     // console.log(tq) / JSON.stringify(tq) must not show the key or the secret.
     Object.defineProperty(this, 'apiSecret', { enumerable: false });
     Object.defineProperty(this, 'apiKey', { enumerable: false });
@@ -134,8 +137,10 @@ export class HttpClient {
     const adapter: AxiosAdapter = async (config) => {
       const sent = typeof config.data === 'string' && config.data ? JSON.parse(config.data) : {};
       const answer = await transport({ method: String(config.method).toUpperCase(), path: config.url || '', body: sent });
+      const sentId = (config.headers as { get?: (name: string) => unknown } | undefined)?.get?.(REQUEST_ID_HEADER);
       const response = {
-        data: JSON.stringify(answer.body), status: answer.status, statusText: '', headers: { 'content-type': 'application/json' }, config, request: {},
+        data: JSON.stringify(answer.body), status: answer.status, statusText: '',
+        headers: { 'content-type': 'application/json', ...(typeof sentId === 'string' && { 'x-request-id': sentId }) }, config, request: {},
       };
       if (answer.status >= 200 && answer.status < 300) return response;
       const code = answer.status >= 500 ? AxiosError.ERR_BAD_RESPONSE : AxiosError.ERR_BAD_REQUEST;
@@ -162,10 +167,11 @@ export class HttpClient {
     return crypto.randomBytes(16).toString('hex');
   }
 
-  private authHeaders(method: string, pathWithQuery: string, body: string) {
+  private authHeaders(method: string, pathWithQuery: string, body: string, requestId: string) {
     const timestamp = Date.now().toString();
     const nonce = this.generateNonce();
     return {
+      [REQUEST_ID_HEADER]: requestId,
       'x-api-key': this.apiKey,
       'x-signature': this.sign(method, pathWithQuery, body, timestamp, nonce),
       'x-timestamp': timestamp,
@@ -175,13 +181,14 @@ export class HttpClient {
 
   async post<T>(path: string, body: Record<string, unknown> = {}): Promise<T> {
     const bodyStr = JSON.stringify(body);
+    const rid = outgoingRequestId(this.requestIdSource);
     try {
       const response = await this.client.post<T>(path, bodyStr, {
-        headers: this.authHeaders('POST', path, bodyStr),
+        headers: this.authHeaders('POST', path, bodyStr, rid),
       });
       return response.data;
     } catch (error) {
-      throw this.handleError(error);
+      throw this.handleError(error, rid);
     }
   }
 
@@ -195,40 +202,43 @@ export class HttpClient {
 
   private async send<T>(method: 'PUT' | 'PATCH', path: string, body: Record<string, unknown>): Promise<T> {
     const bodyStr = JSON.stringify(body);
+    const rid = outgoingRequestId(this.requestIdSource);
     try {
-      const response = await this.client.request<T>({ method, url: path, data: bodyStr, headers: this.authHeaders(method, path, bodyStr) });
+      const response = await this.client.request<T>({ method, url: path, data: bodyStr, headers: this.authHeaders(method, path, bodyStr, rid) });
       return response.data;
     } catch (error) {
-      throw this.handleError(error);
+      throw this.handleError(error, rid);
     }
   }
 
   async get<T>(path: string, params?: Record<string, string | number | boolean>): Promise<T> {
     const query = buildQuery(params);
+    const rid = outgoingRequestId(this.requestIdSource);
     try {
       // Send the pre-built query string as part of the path (not via axios
       // `params`) so the bytes on the wire match what we signed.
       const response = await this.client.get<T>(path + query, {
-        headers: this.authHeaders('GET', path + query, ''),
+        headers: this.authHeaders('GET', path + query, '', rid),
       });
       return response.data;
     } catch (error) {
-      throw this.handleError(error);
+      throw this.handleError(error, rid);
     }
   }
 
   async delete<T>(path: string): Promise<T> {
+    const rid = outgoingRequestId(this.requestIdSource);
     try {
       const response = await this.client.delete<T>(path, {
-        headers: this.authHeaders('DELETE', path, ''),
+        headers: this.authHeaders('DELETE', path, '', rid),
       });
       return response.data;
     } catch (error) {
-      throw this.handleError(error);
+      throw this.handleError(error, rid);
     }
   }
 
-  private handleError(error: unknown): TouchqueAPIError | TouchqueNetworkError {
+  private handleError(error: unknown, sentRequestId: string): TouchqueAPIError | TouchqueNetworkError {
     if (axios.isAxiosError(error)) {
       const axiosErr = error as AxiosError;
       if (!axiosErr.response) {
@@ -236,10 +246,15 @@ export class HttpClient {
         // failure, client-side timeout, etc. Previously this fell through
         // to `status: 500` below and was indistinguishable from Touchque
         // itself returning a real 500.
-        return new TouchqueNetworkError(axiosErr.message, axiosErr.code);
+        return new TouchqueNetworkError(axiosErr.message, axiosErr.code, sentRequestId);
       }
       const status = axiosErr.response.status;
-      const data = (axiosErr.response.data as Record<string, unknown>) || {};
+      let data = (axiosErr.response.data as Record<string, unknown>) || {};
+      if (typeof data === 'string') {
+        try { data = JSON.parse(data) as Record<string, unknown>; } catch { data = {}; }
+      }
+      if (typeof data !== 'object' || data === null) data = {};
+      const requestId = answeredRequestId(axiosErr.response.headers?.['x-request-id'], data, sentRequestId, status);
       return apiError(status, {
         error: data.error as string | undefined,
         message: data.message as string | undefined,
@@ -251,6 +266,7 @@ export class HttpClient {
           ? data.retryAfter
           : Number(axiosErr.response.headers?.['retry-after']) || undefined,
         caseCode: typeof data.caseCode === 'string' ? data.caseCode : undefined,
+        requestId,
         route: typeof data.route === 'string' ? data.route : undefined,
         feature: typeof data.feature === 'string' ? data.feature : undefined,
         field: typeof data.field === 'string' ? data.field : undefined,
@@ -259,6 +275,7 @@ export class HttpClient {
     }
     return new TouchqueAPIError(500, {
       message: error instanceof Error ? error.message : 'Unknown error',
+      requestId: sentRequestId,
     });
   }
 }

@@ -1240,6 +1240,30 @@ field). `offline.verify()` and `offline.verifyTotp()` return these as `{ approve
 
 A feature your organization cannot use here answers 403 as a `TouchqueFeatureError` (still a `TouchqueAPIError`) with `feature` (`device_risk`, `ai_agents`…) and `reason`: `TouchqueFeatureNotInPlanError`, `TouchqueFeatureReadOnlyError` or `TouchqueFeatureOffError` — not in its plan (an owner or admin adds it in the Touchque dashboard), being turned off (reads work for 14 days, changes are refused) or switched off on this Touchque deployment.
 
+### Case codes and request ids
+
+Every `TouchqueAPIError` carries two ids, 5xx errors included:
+
+- `err.caseCode`: the code to show your end user, e.g. "Something went wrong. Tell support: OR-7K2P-9QXM". A 5xx answer
+  carries an error case code (`TQ-…` or `OR-…`); a refusal carries its "Why?" code (`K7P-2QX`). It may be undefined.
+- `err.requestId`: the call's `X-Request-Id`. Log it with your own error.
+
+Your team can search both in the Touchque dashboard (Reports → Errors). Every API request sends `X-Request-Id`: pass
+`requestId: () => yourIncomingRequestId` in the config to reuse your own id (1-64 of `A-Z a-z 0-9 . _ -`), otherwise the
+SDK sends `rq_` and 16 random characters. A `TouchqueNetworkError` carries the `requestId` it sent.
+
+```ts
+try {
+  await tq.login.request({ externalUsername });
+} catch (err) {
+  if (err instanceof TouchqueAPIError) {
+    logger.error({ requestId: err.requestId, caseCode: err.caseCode, status: err.status }, 'Touchque call failed');
+    return res.status(502).json({ message: err.caseCode ? `Tell support: ${err.caseCode}` : 'Please try again.' });
+  }
+  throw err;
+}
+```
+
 ## Security
 
 - Every API request is signed HMAC-SHA256 (method, path+query, timestamp, nonce, body hash).

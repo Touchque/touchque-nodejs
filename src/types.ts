@@ -27,6 +27,13 @@ export interface TouchqueConfig {
   logger?: TouchqueLogger;
   /** `true`: log to `console` when no `logger` is given (local development). */
   debug?: boolean;
+  /**
+   * Your own request id for the current call, sent as `X-Request-Id` so Touchque's
+   * error reports and your logs share one id. Called once per API request; return
+   * your incoming request's id (1-64 of `A-Z a-z 0-9 . _ -`). When it is absent,
+   * returns nothing or returns an invalid id, the SDK sends `rq_` and 16 random characters.
+   */
+  requestId?: () => string | null | undefined;
 }
 
 /** What the SDK logs through: `console`, or any logger with `warn` and `error`. */
@@ -1319,8 +1326,13 @@ export interface TouchqueErrorData {
   attemptsLeft?: number;
   /** Seconds to wait before retrying (429 / 423, 503 `risk_unavailable`). */
   retryAfter?: number;
-  /** "Why?" case code of a refusal (`K7P-2QX`), to show the user. */
+  /**
+   * The code to show the user: a refusal's "Why?" case code (`K7P-2QX`), or on a 5xx the
+   * error's case code (`TQ-7K2P-9QXM`, `OR-7K2P-9QXM`) that Touchque support looks up.
+   */
   caseCode?: string;
+  /** The `X-Request-Id` of the call: Touchque's answer header, else the body's, else the one sent. Log it. */
+  requestId?: string;
   /** Where to send the user instead, e.g. `never_locked_out` on a help-desk check with no phone. */
   route?: string;
   /** The feature a `feature_not_in_plan` / `feature_read_only` / `feature_off` refusal is about (`device_risk`…). */

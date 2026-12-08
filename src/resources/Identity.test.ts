@@ -187,7 +187,7 @@ describe('tq.identity custom domains', () => {
     // The same shape as a 404 the API sends for a domain it does not have.
     answers.push({ status: 404, body: { error: 'not_found', message: 'No custom domain with this id' } });
     const real = await refusal(tq.identity.customDomains.delete('dom_2'));
-    const shape = (e: TouchqueAPIError) => ({ type: Object.getPrototypeOf(e), name: e.name, status: e.status, code: e.code, caseCode: e.caseCode, message: e.message, data: e.data });
+    const shape = (e: TouchqueAPIError) => ({ type: Object.getPrototypeOf(e), name: e.name, status: e.status, code: e.code, caseCode: e.caseCode, message: e.message, data: { ...e.data, requestId: undefined } });
     expect(shape(missing)).toEqual(shape(real));
   });
 

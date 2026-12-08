@@ -21,8 +21,13 @@ export class TouchqueAPIError extends TouchqueError {
   public readonly status: number;
   public readonly code: string | undefined;
   public readonly data: TouchqueErrorData;
-  /** "Why?" case code of a refusal (`K7P-2QX`), to show the user; undefined for other errors. */
+  /**
+   * The code to show the user ("Tell support: OR-7K2P-9QXM"): a refusal's "Why?" case code
+   * (`K7P-2QX`), or a 5xx error's case code (`TQ-…`, `OR-…`); undefined when the answer has none.
+   */
   public readonly caseCode: string | undefined;
+  /** The call's `X-Request-Id` (Touchque's, else the one the SDK sent): log it; searchable in the dashboard. */
+  public readonly requestId: string | undefined;
 
   constructor(status: number, data: TouchqueErrorData) {
     const message = data.message || data.error || `Touchque API Error: HTTP ${status}`;
@@ -32,6 +37,7 @@ export class TouchqueAPIError extends TouchqueError {
     this.code = data.code;
     this.data = data;
     this.caseCode = typeof data.caseCode === 'string' ? data.caseCode : undefined;
+    this.requestId = typeof data.requestId === 'string' ? data.requestId : undefined;
   }
 }
 
@@ -149,11 +155,14 @@ export function apiError(status: number, data: TouchqueErrorData): TouchqueAPIEr
  */
 export class TouchqueNetworkError extends TouchqueError {
   public readonly code: string | undefined;
+  /** The `X-Request-Id` the SDK sent, when the request got that far: log it. */
+  public readonly requestId: string | undefined;
 
-  constructor(message: string, code?: string) {
+  constructor(message: string, code?: string, requestId?: string) {
     super(`Touchque: network request failed${code ? ` (${code})` : ''} — ${message}`);
     this.name = 'TouchqueNetworkError';
     this.code = code;
+    this.requestId = requestId;
   }
 }
 

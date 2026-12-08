@@ -33,6 +33,7 @@ import * as crypto from 'crypto';
 import { readFileSync } from 'fs';
 import axios, { AxiosInstance } from 'axios';
 import { TouchqueAPIError, TouchqueConfigError, TouchqueNetworkError, TouchqueTimeoutError, apiError } from './errors';
+import { REQUEST_ID_HEADER, answeredRequestId, newRequestId } from './core/requestId';
 import { AGENT_ASSERTION_TYPE, jwkThumbprint } from './agent';
 
 type Jwk = crypto.JsonWebKey & { kid?: string; alg?: string };
@@ -222,14 +223,19 @@ export class TouchqueOrgAgent {
     const form = new URLSearchParams({ client_id: this.agentId, client_assertion_type: AGENT_ASSERTION_TYPE, client_assertion: await this.assertion(`${this.issuer}/sso/token`) });
     for (const [k, v] of Object.entries(fields)) if (v !== undefined && v !== '') form.set(k, v);
     let res;
+    const rid = newRequestId();
     try {
-      res = await this.client.post(url, form.toString(), { headers: { 'Content-Type': 'application/x-www-form-urlencoded', ...(dpop && { DPoP: this.dpopProof('POST', url) }) } });
+      res = await this.client.post(url, form.toString(), { headers: { 'Content-Type': 'application/x-www-form-urlencoded', [REQUEST_ID_HEADER]: rid, ...(dpop && { DPoP: this.dpopProof('POST', url) }) } });
     } catch (err: any) {
-      throw new TouchqueNetworkError(err?.message || String(err), err?.code);
+      throw new TouchqueNetworkError(err?.message || String(err), err?.code, rid);
     }
     if (res.status !== 200) {
       const data = res.data || {};
-      throw apiError(res.status, { error: data.error, code: data.error, message: data.error_description ?? data.message ?? data.error, feature: data.feature });
+      throw apiError(res.status, {
+        error: data.error, code: data.error, message: data.error_description ?? data.message ?? data.error, feature: data.feature,
+        caseCode: typeof data.caseCode === 'string' ? data.caseCode : undefined,
+        requestId: answeredRequestId(res.headers?.['x-request-id'], data, rid, res.status),
+      });
     }
     return res.data;
   }

@@ -10,6 +10,7 @@
 import * as crypto from 'crypto';
 import axios, { AxiosInstance } from 'axios';
 import { TouchqueAPIError, TouchqueApprovalError, TouchqueConfigError, TouchqueNetworkError, TouchqueTimeoutError, apiError } from './errors';
+import { REQUEST_ID_HEADER, answeredRequestId, newRequestId } from './core/requestId';
 import type { AuthorizationDetail } from './approvalToken';
 import type { AgentPublicJwk } from './resources/Agents';
 
@@ -231,8 +232,9 @@ export class TouchqueAgent {
     });
   }
 
-  private fail(status: number, data: Record<string, any>): TouchqueAPIError {
+  private fail(status: number, data: Record<string, any>, requestId?: string): TouchqueAPIError {
     return apiError(status, {
+      requestId,
       error: data.error,
       code: data.code ?? data.error,
       message: data.error_description ?? data.error,
@@ -250,12 +252,13 @@ export class TouchqueAgent {
     const form = new URLSearchParams({ grant_type: 'client_credentials', client_assertion_type: AGENT_ASSERTION_TYPE, client_assertion: assertion });
     if (this.scope) form.set('scope', this.scope);
     let res;
+    const rid = newRequestId();
     try {
-      res = await this.client.post(url, form.toString(), { headers: { 'Content-Type': 'application/x-www-form-urlencoded', DPoP: this.dpop('POST', url) } });
+      res = await this.client.post(url, form.toString(), { headers: { 'Content-Type': 'application/x-www-form-urlencoded', DPoP: this.dpop('POST', url), [REQUEST_ID_HEADER]: rid } });
     } catch (err: any) {
-      throw new TouchqueNetworkError(err?.message || String(err), err?.code);
+      throw new TouchqueNetworkError(err?.message || String(err), err?.code, rid);
     }
-    if (res.status !== 200) throw this.fail(res.status, res.data || {});
+    if (res.status !== 200) throw this.fail(res.status, res.data || {}, answeredRequestId(res.headers?.['x-request-id'], res.data, rid, res.status));
     this.token = { value: res.data.access_token, expiresAt: Date.now() + (res.data.expires_in || 600) * 1000 };
     return this.token.value;
   }
@@ -272,19 +275,20 @@ export class TouchqueAgent {
     const token = await this.accessToken();
     const url = `${this.baseUrl}${path}`;
     let res;
+    const rid = newRequestId();
     try {
       res = await this.client.request({
         method, url, data: body === undefined ? undefined : JSON.stringify(body),
-        headers: { Authorization: `DPoP ${token}`, DPoP: this.dpop(method, url.split('?')[0], token), ...(body !== undefined && { 'Content-Type': 'application/json' }) },
+        headers: { Authorization: `DPoP ${token}`, DPoP: this.dpop(method, url.split('?')[0], token), [REQUEST_ID_HEADER]: rid, ...(body !== undefined && { 'Content-Type': 'application/json' }) },
       });
     } catch (err: any) {
-      throw new TouchqueNetworkError(err?.message || String(err), err?.code);
+      throw new TouchqueNetworkError(err?.message || String(err), err?.code, rid);
     }
     if (res.status === 401 && !retried && (res.data?.code === 'invalid_token')) {
       this.token = null;
       return this.request<T>(method, path, body, true);
     }
-    if (res.status < 200 || res.status >= 300) throw this.fail(res.status, res.data || {});
+    if (res.status < 200 || res.status >= 300) throw this.fail(res.status, res.data || {}, answeredRequestId(res.headers?.['x-request-id'], res.data, rid, res.status));
     return res.data as T;
   }
 
