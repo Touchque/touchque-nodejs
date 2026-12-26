@@ -1328,7 +1328,7 @@ export interface TouchqueErrorData {
   retryAfter?: number;
   /**
    * The code to show the user: a refusal's "Why?" case code (`K7P-2QX`), or on a 5xx the
-   * error's case code (`TQ-7K2P-9QXM`, `OR-7K2P-9QXM`) that Touchque support looks up.
+   * error code (`7K2-P9Q-XMB`: 9 characters, XXX-XXX-XXX) that Touchque support looks up.
    */
   caseCode?: string;
   /** The `X-Request-Id` of the call: Touchque's answer header, else the body's, else the one sent. Log it. */

@@ -268,24 +268,24 @@ describe('HttpClient — X-Request-Id', () => {
   test('a 5xx error carries caseCode and the answered X-Request-Id', async () => {
     const post = vi.fn().mockRejectedValue({
       isAxiosError: true,
-      response: { status: 500, data: { error: 'internal_error', caseCode: 'OR-7K2P-9QXM', requestId: 'body-id' }, headers: { 'x-request-id': 'header-id' } },
+      response: { status: 500, data: { error: 'internal_error', caseCode: '7K2-P9Q-XMB', requestId: 'body-id' }, headers: { 'x-request-id': 'header-id' } },
     });
     (axios.create as any) = vi.fn(() => ({ post, get: vi.fn(), delete: vi.fn() }));
     (axios.isAxiosError as any) = vi.fn(() => true);
     const err: any = await new HttpClient(VALID_CONFIG).post('/login/request', {}).catch((e) => e);
     expect(err).toBeInstanceOf(TouchqueAPIError);
-    expect(err).toMatchObject({ status: 500, caseCode: 'OR-7K2P-9QXM', requestId: 'header-id' });
+    expect(err).toMatchObject({ status: 500, caseCode: '7K2-P9Q-XMB', requestId: 'header-id' });
   });
 
   test('requestId falls back to the body, then to the id sent', async () => {
     const post = vi.fn()
-      .mockRejectedValueOnce({ isAxiosError: true, response: { status: 502, data: { requestId: 'body-id', caseCode: 'TQ-AAAA-BBBB' }, headers: {} } })
+      .mockRejectedValueOnce({ isAxiosError: true, response: { status: 502, data: { requestId: 'body-id', caseCode: 'AAA-BBB-CCC' }, headers: {} } })
       .mockRejectedValueOnce({ isAxiosError: true, response: { status: 403, data: { code: 'blocked', requestId: 'login-1' }, headers: {} } });
     (axios.create as any) = vi.fn(() => ({ post, get: vi.fn(), delete: vi.fn() }));
     (axios.isAxiosError as any) = vi.fn(() => true);
     const client = new HttpClient({ ...VALID_CONFIG, requestId: () => 'mine-1' });
     const fromBody: any = await client.post('/x', {}).catch((e) => e);
-    expect(fromBody).toMatchObject({ requestId: 'body-id', caseCode: 'TQ-AAAA-BBBB' });
+    expect(fromBody).toMatchObject({ requestId: 'body-id', caseCode: 'AAA-BBB-CCC' });
     // A 4xx body's requestId is an approval request's id, never the X-Request-Id.
     const sent: any = await client.post('/x', {}).catch((e) => e);
     expect(sent).toMatchObject({ requestId: 'mine-1', caseCode: undefined });

@@ -984,10 +984,11 @@ if (purpose === 'approve') {
 ## Touchque Login (hosted sign-in)
 
 Sign-up and sign-in pages for your own customers, on your brand, over OpenID Connect: at
-`https://<slug>.login.touchque.com` or your own domain. In the dashboard, add **Touchque Login** under
-**Organization → Modules**, then follow the guide under **Touchque Login → Setup**: you choose your sign-in
-address and add your first app. More apps are under **Touchque Login → Setup → Apps** (**Add app**), each
-with its **Callback URLs**. The full guide (Next.js, single-page apps, the Management API):
+`https://<slug>.login.touchque.com` or your own domain. Touchque turns **Touchque Login** on for your
+organization (ask Touchque support at support.touchque.com; it then shows under **Settings → Modules**). Then
+follow the guide under **Touchque Login → Setup**: you choose your sign-in address and add your first app.
+More apps are under **Touchque Login → Setup → Apps** (**Add app**), each with its **Callback URLs**.
+The full guide (Next.js, single-page apps, the Management API):
 [support.touchque.com/touchque-login](https://support.touchque.com/touchque-login).
 
 `HostedLogin` is the OpenID Connect client. Every sign-in uses PKCE (S256), `state` and `nonce`, and the ID
@@ -1238,17 +1239,17 @@ Refusals to branch on are in `TouchqueErrorCodes` (`err.code`; `err.data.reason`
 field). `offline.verify()` and `offline.verifyTotp()` return these as `{ approved: false, reason, detail? }`
 (`detail`: what lay behind it), except `risk_unavailable`, which they throw.
 
-A feature your organization cannot use here answers 403 as a `TouchqueFeatureError` (still a `TouchqueAPIError`) with `feature` (`device_risk`, `ai_agents`…) and `reason`: `TouchqueFeatureNotInPlanError`, `TouchqueFeatureReadOnlyError` or `TouchqueFeatureOffError` — not in its plan (an owner or admin adds it in the Touchque dashboard), being turned off (reads work for 14 days, changes are refused) or switched off on this Touchque deployment.
+A feature your organization cannot use here answers 403 as a `TouchqueFeatureError` (still a `TouchqueAPIError`) with `feature` (`device_risk`, `ai_agents`…) and `reason`: `TouchqueFeatureNotInPlanError`, `TouchqueFeatureReadOnlyError` or `TouchqueFeatureOffError` — not in its plan (Touchque turns modules on: ask Touchque support at support.touchque.com), being turned off (reads work for 14 days, changes are refused) or switched off on this Touchque deployment.
 
 ### Case codes and request ids
 
 Every `TouchqueAPIError` carries two ids, 5xx errors included:
 
-- `err.caseCode`: the code to show your end user, e.g. "Something went wrong. Tell support: OR-7K2P-9QXM". A 5xx answer
-  carries an error case code (`TQ-…` or `OR-…`); a refusal carries its "Why?" code (`K7P-2QX`). It may be undefined.
+- `err.caseCode`: the code to show your end user, e.g. "Something went wrong. Tell support: 7K2-P9Q-XMB". A 5xx answer
+  carries an error code (9 characters, XXX-XXX-XXX); a refusal carries its "Why?" code (`K7P-2QX`). It may be undefined.
 - `err.requestId`: the call's `X-Request-Id`. Log it with your own error.
 
-Your team can search both in the Touchque dashboard (Reports → Errors). Every API request sends `X-Request-Id`: pass
+Your team can open the code in the Touchque dashboard (Reports → Errors); an error opened there shows its request id, to match your logs. Every API request sends `X-Request-Id`: pass
 `requestId: () => yourIncomingRequestId` in the config to reuse your own id (1-64 of `A-Z a-z 0-9 . _ -`), otherwise the
 SDK sends `rq_` and 16 random characters. A `TouchqueNetworkError` carries the `requestId` it sent.
 

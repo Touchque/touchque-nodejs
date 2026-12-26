@@ -1,6 +1,6 @@
 {
   "name": "@touchque/node",
-  "version": "6.2.0",
+  "version": "6.2.1",
   "description": "Official Node.js SDK for Touchque Authenticator (2FA/MFA, passkeys, adaptive auth)",
   "repository": {
     "type": "git",

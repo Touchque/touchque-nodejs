@@ -22,8 +22,9 @@ export class TouchqueAPIError extends TouchqueError {
   public readonly code: string | undefined;
   public readonly data: TouchqueErrorData;
   /**
-   * The code to show the user ("Tell support: OR-7K2P-9QXM"): a refusal's "Why?" case code
-   * (`K7P-2QX`), or a 5xx error's case code (`TQ-…`, `OR-…`); undefined when the answer has none.
+   * The code to show the user ("Tell support: 7K2-P9Q-XMB"): a refusal's "Why?" case code
+   * (`K7P-2QX`), or a 5xx answer's error code (9 characters, XXX-XXX-XXX); undefined when the
+   * answer has none.
    */
   public readonly caseCode: string | undefined;
   /** The call's `X-Request-Id` (Touchque's, else the one the SDK sent): log it; searchable in the dashboard. */
@@ -44,8 +45,8 @@ export class TouchqueAPIError extends TouchqueError {
 /**
  * The organization behind your workspace cannot use this feature here (HTTP
  * 403). `reason`:
- * - `not_in_plan` — the feature is not in its plan (`feature_not_in_plan`): an
- *   owner or admin adds it in the Touchque dashboard;
+ * - `not_in_plan` — the feature is not in its plan (`feature_not_in_plan`):
+ *   Touchque turns modules on, so ask Touchque support (support.touchque.com);
  * - `read_only` — it is being turned off (`feature_read_only`): reads still
  *   work for 14 days, changes are refused;
  * - `off` — it is switched off on this Touchque deployment (`feature_off`).
